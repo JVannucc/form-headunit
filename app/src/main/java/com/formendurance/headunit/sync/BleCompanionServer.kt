@@ -18,6 +18,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
@@ -265,6 +267,7 @@ class BleCompanionServer(
                 val json = JSONObject().apply {
                     put("pendingRides", store.listPendingFits().size)
                     put("version", appVersion)
+                    put("wifi", hasInternet())
                 }.toString().toByteArray(Charsets.UTF_8)
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, json)
             } else {
@@ -352,18 +355,25 @@ class BleCompanionServer(
                     val sha = otaExpectedSha256
                     otaExpectedSha256 = null
                     if (f == null || otaBytesWritten != rxExpectedLen.toLong()) {
-                        sendResp(device, JSONObject().put("ok", false).put("error", "ota_size_mismatch"))
-                        onStatusChanged("OTA Failed")
+                        sendResp(
+                            device,
+                            JSONObject()
+                                .put("ok", false)
+                                .put("error", "ota_size_mismatch_${otaBytesWritten}_vs_$rxExpectedLen")
+                        )
+                        onStatusChanged("OTA Failed ($otaBytesWritten/$rxExpectedLen)")
                         return
                     }
                     onStatusChanged("Installing OTA…")
-                    val err = OtaUpdater.installApkSilently(context, f, sha)
-                    if (err == null) {
-                        sendResp(device, JSONObject().put("ok", true).put("installing", true))
-                    } else {
-                        sendResp(device, JSONObject().put("ok", false).put("error", err))
-                        onStatusChanged("OTA Err: $err")
-                    }
+                    Thread {
+                        val err = OtaUpdater.installApkSilently(context, f, sha)
+                        if (err == null) {
+                            sendResp(device, JSONObject().put("ok", true).put("installing", true))
+                        } else {
+                            sendResp(device, JSONObject().put("ok", false).put("error", err))
+                            onStatusChanged("OTA Err: $err")
+                        }
+                    }.start()
                     return
                 }
                 val payload = rxBuffer.toByteArray()
@@ -476,11 +486,17 @@ class BleCompanionServer(
                 val parts = cmd.removePrefix("OTA_URL:").split("|")
                 val url = parts.getOrNull(0)?.trim().orEmpty()
                 val sha = parts.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
-                if (url.startsWith("http")) {
-                    sendResp(device, JSONObject().put("ok", true).put("otaUrlStarted", true))
-                    OtaUpdater.downloadAndInstallFromUrl(context, url, sha) { s -> onStatusChanged(s) }
-                } else {
-                    sendResp(device, JSONObject().put("ok", false).put("error", "bad_ota_url"))
+                when {
+                    !hasInternet() -> {
+                        sendResp(device, JSONObject().put("ok", false).put("error", "no_wifi"))
+                    }
+                    url.startsWith("http") -> {
+                        sendResp(device, JSONObject().put("ok", true).put("otaUrlStarted", true))
+                        OtaUpdater.downloadAndInstallFromUrl(context, url, sha) { s -> onStatusChanged(s) }
+                    }
+                    else -> {
+                        sendResp(device, JSONObject().put("ok", false).put("error", "bad_ota_url"))
+                    }
                 }
             }
             cmd.startsWith("TRAINER_LINK:") -> {
@@ -506,6 +522,14 @@ class BleCompanionServer(
             }
         }
     }
+
+    private fun hasInternet(): Boolean = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }.getOrDefault(false)
 
     private fun sendResp(device: BluetoothDevice, json: JSONObject) {
         val body = json.toString().toByteArray(Charsets.UTF_8)
