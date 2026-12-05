@@ -8,7 +8,7 @@ import android.graphics.RectF
 import android.view.View
 
 /**
- * Pure monochrome Form Steel vector icons for the bottom navigation bar —
+ * Pure monochrome Form Steel vector icons for the persistent bottom navigation bar —
  * matching form-mobile's exact TabIcon glyphs with zero system emoji.
  */
 class NavIconView(
@@ -17,7 +17,7 @@ class NavIconView(
     color: Int
 ) : View(context) {
 
-    enum class Kind { OVERVIEW, ACTIVITIES, ROUTES, TRAINER, SENSORS }
+    enum class Kind { OVERVIEW, ACTIVITIES, SCREENS, TRAINER, SENSORS }
 
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         this.color = color
@@ -31,6 +31,13 @@ class NavIconView(
     }
     private val path = Path()
     private val arcRect = RectF()
+
+    fun setIconColor(color: Int) {
+        if (strokePaint.color == color) return
+        strokePaint.color = color
+        fillPaint.color = color
+        invalidate()
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
@@ -58,18 +65,12 @@ class NavIconView(
                 canvas.drawRoundRect(RectF(10f * u, 9f * u, 14f * u, 19.5f * u), 1f * u, 1f * u, strokePaint)
                 canvas.drawRoundRect(RectF(16f * u, 5f * u, 20f * u, 19.5f * u), 1f * u, 1f * u, strokePaint)
             }
-            Kind.ROUTES -> {
-                // S-curve route with start & end nodes (matches form-mobile Courses icon)
-                canvas.drawCircle(6.5f * u, 6.5f * u, 2.2f * u, strokePaint)
-                canvas.drawCircle(17.5f * u, 17.5f * u, 2.2f * u, strokePaint)
-                path.reset()
-                path.moveTo(8.7f * u, 6.5f * u)
-                path.lineTo(15f * u, 6.5f * u)
-                path.cubicTo(19f * u, 6.5f * u, 19f * u, 12f * u, 15f * u, 12f * u)
-                path.lineTo(9f * u, 12f * u)
-                path.cubicTo(5f * u, 12f * u, 5f * u, 17.5f * u, 9f * u, 17.5f * u)
-                path.lineTo(15.3f * u, 17.5f * u)
-                canvas.drawPath(path, strokePaint)
+            Kind.SCREENS -> {
+                // Crisp 2x2 rounded data-grid squares for Data Screens editor
+                canvas.drawRoundRect(RectF(4f * u, 4f * u, 10.5f * u, 10.5f * u), 1.8f * u, 1.8f * u, strokePaint)
+                canvas.drawRoundRect(RectF(13.5f * u, 4f * u, 20f * u, 10.5f * u), 1.8f * u, 1.8f * u, strokePaint)
+                canvas.drawRoundRect(RectF(4f * u, 13.5f * u, 10.5f * u, 20f * u), 1.8f * u, 1.8f * u, strokePaint)
+                canvas.drawRoundRect(RectF(13.5f * u, 13.5f * u, 20f * u, 20f * u), 1.8f * u, 1.8f * u, strokePaint)
             }
             Kind.TRAINER -> {
                 // Clean monochrome lightning bolt (matches form-mobile Workout icon)

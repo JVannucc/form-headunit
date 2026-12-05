@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
-import android.graphics.Typeface
 import android.view.View
 import java.util.Locale
 import kotlin.math.cos
@@ -52,12 +51,16 @@ class PowerArcGaugeView(context: Context) : View(context) {
     private val powerTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = FormTheme.INK
         textAlign = Paint.Align.CENTER
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        typeface = FormTheme.fontSemiBold
+        fontFeatureSettings = "tnum"
+        letterSpacing = -0.04f
     }
     private val subTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = FormTheme.MUTED
         textAlign = Paint.Align.CENTER
-        typeface = Typeface.DEFAULT_BOLD
+        typeface = FormTheme.fontBold
+        fontFeatureSettings = "tnum"
+        letterSpacing = 0.08f
     }
 
     fun update(livePower: Int?, ftpWatts: Int, targetMin: Int?, targetMax: Int?, wPerKg: Double?) {
@@ -66,6 +69,8 @@ class PowerArcGaugeView(context: Context) : View(context) {
         this.targetMin = targetMin
         this.targetMax = targetMax
         this.wPerKg = wPerKg
+        powerTextPaint.typeface = FormTheme.fontSemiBold
+        subTextPaint.typeface = FormTheme.fontBold
         invalidate()
     }
 
@@ -99,34 +104,35 @@ class PowerArcGaugeView(context: Context) : View(context) {
             canvas.drawArc(arcRect, a1, (a2 - a1).coerceAtLeast(6f), false, targetBandPaint)
         }
 
-        // Draw live power sweep & needle
+        // Draw live power sweep & needle only when positive power is active
         val p = livePower ?: 0
         val frac = (p / maxScale).coerceIn(0f, 1f)
         val zoneColor = resolveColor(livePower)
         valueArcPaint.color = zoneColor
         if (livePower != null && p > 0) {
             canvas.drawArc(arcRect, startAngle, frac * sweepTotal, false, valueArcPaint)
+            val angleRad = Math.toRadians((startAngle + frac * sweepTotal).toDouble())
+            val innerR = radius - strokeW * 0.9f
+            val outerR = radius + strokeW * 0.65f
+            canvas.drawLine(
+                cx + (innerR * cos(angleRad)).toFloat(),
+                cy + (innerR * sin(angleRad)).toFloat(),
+                cx + (outerR * cos(angleRad)).toFloat(),
+                cy + (outerR * sin(angleRad)).toFloat(),
+                needlePaint
+            )
         }
 
-        val angleRad = Math.toRadians((startAngle + frac * sweepTotal).toDouble())
-        val innerR = radius - strokeW * 0.9f
-        val outerR = radius + strokeW * 0.65f
-        canvas.drawLine(
-            cx + (innerR * cos(angleRad)).toFloat(),
-            cy + (innerR * sin(angleRad)).toFloat(),
-            cx + (outerR * cos(angleRad)).toFloat(),
-            cy + (outerR * sin(angleRad)).toFloat(),
-            needlePaint
-        )
-
         // Giant center power readout
+        powerTextPaint.typeface = FormTheme.fontSemiBold
+        subTextPaint.typeface = FormTheme.fontBold
         powerTextPaint.textSize = (radius * 0.56f).coerceIn(48f, 118f)
-        canvas.drawText(livePower?.toString() ?: "---", cx, cy - radius * 0.14f, powerTextPaint)
+        canvas.drawText(livePower?.toString() ?: "—", cx, cy - radius * 0.14f, powerTextPaint)
 
         // Zone + W/kg subtitle
-        subTextPaint.textSize = (radius * 0.16f).coerceIn(18f, 30f)
+        subTextPaint.textSize = (radius * 0.15f).coerceIn(16f, 26f)
         subTextPaint.color = zoneColor
-        val wkgStr = wPerKg?.let { String.format(Locale.US, " • %.2f W/kg", it) } ?: ""
+        val wkgStr = wPerKg?.let { String.format(Locale.US, " · %.2f W/kg", it) } ?: ""
         canvas.drawText("${zoneLabel(livePower)}$wkgStr", cx, cy + radius * 0.08f, subTextPaint)
     }
 
@@ -138,7 +144,13 @@ class PowerArcGaugeView(context: Context) : View(context) {
                 else -> FormTheme.INK
             }
         }
-        return FormTheme.INK
+        val pct = power.toFloat() / ftpWatts
+        return when {
+            pct < 0.56f -> FormTheme.BAND_LOW
+            pct < 0.76f -> FormTheme.ACCENT
+            pct < 1.06f -> FormTheme.BAND_HIGH
+            else -> FormTheme.BAND_STRAIN
+        }
     }
 
     private fun zoneLabel(power: Int?): String {

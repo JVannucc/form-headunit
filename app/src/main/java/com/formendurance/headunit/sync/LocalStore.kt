@@ -95,9 +95,41 @@ class LocalStore(context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    fun saveComputerProfiles(profiles: List<com.formendurance.headunit.model.SyncedComputerProfile>) {
+    var hasLocalProfileEdits: Boolean
+        get() = prefs.getBoolean("local_profile_edits", false)
+        set(value) = prefs.edit().putBoolean("local_profile_edits", value).apply()
+
+    fun saveComputerProfiles(
+        profiles: List<com.formendurance.headunit.model.SyncedComputerProfile>,
+        fromLocalEdit: Boolean = false
+    ) {
         val arr = JSONArray().apply { profiles.forEach { put(it.toJson()) } }
         profilesFile.writeText(arr.toString())
+        if (fromLocalEdit) hasLocalProfileEdits = true
+    }
+
+    /**
+     * Two-way merge of incoming phone computer profiles with local head-unit profiles.
+     * If the rider edited screens on the head unit since last sync, local edits win for matching IDs
+     * and any new phone profiles are appended.
+     */
+    fun mergeComputerProfiles(
+        incoming: List<com.formendurance.headunit.model.SyncedComputerProfile>
+    ): List<com.formendurance.headunit.model.SyncedComputerProfile> {
+        val local = loadComputerProfiles()
+        if (incoming.isEmpty()) return local
+        if (local.isEmpty() || !hasLocalProfileEdits) {
+            saveComputerProfiles(incoming, fromLocalEdit = false)
+            return incoming
+        }
+        val byId = LinkedHashMap<String, com.formendurance.headunit.model.SyncedComputerProfile>()
+        for (p in local) byId[p.id] = p
+        for (p in incoming) {
+            if (p.id !in byId) byId[p.id] = p
+        }
+        val merged = byId.values.toList()
+        saveComputerProfiles(merged, fromLocalEdit = false)
+        return merged
     }
 
     fun loadComputerProfiles(): List<com.formendurance.headunit.model.SyncedComputerProfile> {
@@ -198,6 +230,16 @@ class LocalStore(context: Context) {
 
     fun devicesForRole(role: String): List<SavedBleDevice> =
         loadSavedDevices().filter { it.role == role }
+
+    fun removeDevice(idOrMac: String) {
+        val remaining = loadSavedDevices().filterNot {
+            it.id.equals(idOrMac, true) || it.macAddress.equals(idOrMac, true)
+        }
+        saveSavedDevices(remaining)
+        for (k in listOf("hr", "pwr", "csc", "radar", "dji")) {
+            if (getPairedAddress(k)?.equals(idOrMac, true) == true) setPairedAddress(k, null)
+        }
+    }
 
     fun savePendingFit(rideId: String, fitBytes: ByteArray): File {
         val f = File(ridesDir, "$rideId.fit")

@@ -7,29 +7,70 @@ import java.util.Locale
 /**
  * Exact Kotlin match for Form Endurance's ComputerProfile & ComputerLayout
  * (form-mobile/src/ride/profiles.ts & computerFields.ts).
- * Synced over BLE so your exact custom profiles (Road, Gravel, Trainer, Race)
- * and custom data pages appear automatically on the Pixel 3 head unit.
+ * Synced over BLE and directly editable on the Pixel 3 Head Unit.
  */
 data class ComputerPageSpec(
     val hero: String = "power3s",
     val showHero: Boolean = true,
-    val grid: List<String> = listOf("speed", "hr", "cadence", "grade", "distanceKm", "time")
+    val columns: Int = 2,
+    val rows: Int = 3,
+    val grid: List<String> = listOf("speed", "distanceKm", "hr", "cadence", "time", "grade")
 ) {
+    fun normalized(): ComputerPageSpec {
+        val cols = columns.coerceIn(1, 2)
+        val r = rows.coerceIn(2, 4)
+        val needed = cols * r
+        val fallbackPool = listOf(
+            "speed", "distanceKm", "hr", "cadence",
+            "time", "grade", "elevation", "ascent",
+            "avgPower", "np", "if", "tss"
+        )
+        val filled = grid.toMutableList()
+        var idx = 0
+        while (filled.size < needed && idx < fallbackPool.size) {
+            val candidate = fallbackPool[idx++]
+            if (candidate !in filled) filled.add(candidate)
+        }
+        while (filled.size < needed) {
+            filled.add(fallbackPool[filled.size % fallbackPool.size])
+        }
+        return copy(
+            columns = cols,
+            rows = r,
+            grid = filled.take(needed)
+        )
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
-        put("hero", hero)
-        put("showHero", showHero)
-        put("grid", JSONArray().apply { grid.forEach { put(it) } })
+        val norm = normalized()
+        put("hero", norm.hero)
+        put("showHero", norm.showHero)
+        put("columns", norm.columns)
+        put("rows", norm.rows)
+        put("gridSize", norm.columns * norm.rows)
+        put("grid", JSONArray().apply { norm.grid.forEach { put(it) } })
     }
 
     companion object {
         fun fromJson(o: JSONObject): ComputerPageSpec {
             val gArr = o.optJSONArray("grid") ?: JSONArray()
             val list = (0 until gArr.length()).mapNotNull { gArr.optString(it).takeIf { s -> s.isNotBlank() } }
+            val cols = if (o.has("columns")) o.optInt("columns", 2).coerceIn(1, 2) else 2
+            val gridSize = o.optInt("gridSize", 0)
+            val inferredRows = when {
+                o.has("rows") -> o.optInt("rows", 3)
+                gridSize in listOf(4, 6, 8) -> (gridSize / cols).coerceIn(2, 4)
+                list.size <= 4 -> 2
+                list.size >= 8 -> 4
+                else -> 3
+            }.coerceIn(2, 4)
             return ComputerPageSpec(
                 hero = o.optString("hero", "power3s"),
                 showHero = o.optBoolean("showHero", true),
-                grid = if (list.isNotEmpty()) list else listOf("speed", "hr", "cadence", "grade", "distanceKm", "time")
-            )
+                columns = cols,
+                rows = inferredRows,
+                grid = if (list.isNotEmpty()) list else listOf("speed", "distanceKm", "hr", "cadence", "time", "grade")
+            ).normalized()
         }
     }
 }
@@ -55,35 +96,158 @@ data class SyncedComputerProfile(
             return SyncedComputerProfile(
                 id = o.optString("id", "default"),
                 name = o.optString("name", "Road"),
-                pages = if (pages.isNotEmpty()) pages else listOf(ComputerPageSpec())
+                pages = if (pages.isNotEmpty()) pages else FieldCatalog.defaultProfiles().first().pages
             )
         }
     }
 }
 
+data class FieldSpec(
+    val id: String,
+    val label: String,
+    val unit: String,
+    val group: String,
+    val sample: String,
+    val isGraph: Boolean = false,
+    val trainerOnly: Boolean = false
+)
+
+object FieldCatalog {
+    const val MAX_PAGES = 4
+    val groups: List<String> = listOf("Power", "Heart", "Ride", "Graphs")
+
+    val all: List<FieldSpec> = listOf(
+        // Power
+        FieldSpec("power", "Power", "W", "Power", "278"),
+        FieldSpec("power3s", "3s Power", "W", "Power", "284"),
+        FieldSpec("avgPower", "Avg Power", "W", "Power", "241"),
+        FieldSpec("np", "Weighted Power", "W", "Power", "256"),
+        FieldSpec("maxPower", "Max Power", "W", "Power", "642"),
+        FieldSpec("wkg", "W/kg", "", "Power", "3.89"),
+        FieldSpec("kj", "Work", "kJ", "Power", "1420"),
+        FieldSpec("calories", "Calories", "kcal", "Power", "1420"),
+        FieldSpec("if", "Intensity IF", "", "Power", "0.83"),
+        FieldSpec("tss", "Load TSS", "", "Power", "118"),
+        FieldSpec("ftp", "FTP", "W", "Power", "295"),
+        FieldSpec("wbal", "W'bal Tank", "%", "Power", "86"),
+        FieldSpec("target", "Target", "", "Power", "285W", trainerOnly = true),
+        FieldSpec("remaining", "Step Left", "", "Power", "04:15", trainerOnly = true),
+        FieldSpec("lr", "L/R Balance", "%", "Power", "49/51"),
+        FieldSpec("lapPower", "Lap Power", "W", "Power", "264"),
+        FieldSpec("lastLapPower", "Last Lap Power", "W", "Power", "271"),
+        // Heart
+        FieldSpec("hr", "Heart Rate", "bpm", "Heart", "154"),
+        FieldSpec("avgHr", "Avg HR", "bpm", "Heart", "148"),
+        FieldSpec("maxHr", "Max HR", "bpm", "Heart", "179"),
+        FieldSpec("lapHr", "Lap HR", "bpm", "Heart", "156"),
+        // Ride
+        FieldSpec("speed", "Speed", "km/h", "Ride", "34.2"),
+        FieldSpec("avgSpeed", "Avg Speed", "km/h", "Ride", "31.8"),
+        FieldSpec("distanceKm", "Distance", "km", "Ride", "42.65"),
+        FieldSpec("cadence", "Cadence", "rpm", "Ride", "89"),
+        FieldSpec("avgCadence", "Avg Cadence", "rpm", "Ride", "87"),
+        FieldSpec("time", "Moving Time", "", "Ride", "1:14:22"),
+        FieldSpec("elevation", "Elevation", "m", "Ride", "412"),
+        FieldSpec("ascent", "Ascent", "m", "Ride", "680"),
+        FieldSpec("grade", "Grade", "%", "Ride", "+4.2"),
+        FieldSpec("vam", "Climb VAM", "m/h", "Ride", "1040"),
+        FieldSpec("lap", "Lap", "", "Ride", "3"),
+        FieldSpec("lapTime", "Lap Time", "", "Ride", "12:08"),
+        FieldSpec("lapCadence", "Lap Cadence", "rpm", "Ride", "91"),
+        FieldSpec("lapDistanceKm", "Lap Dist", "km", "Ride", "6.40"),
+        FieldSpec("lastLapTime", "Last Lap Time", "", "Ride", "11:52"),
+        FieldSpec("gear", "Gear", "", "Ride", "14", trainerOnly = true),
+        // Graphs (60s rolling live telemetry + workout profile)
+        FieldSpec("powerGraph", "Power Graph", "W", "Graphs", "60s", isGraph = true),
+        FieldSpec("hrGraph", "Heart-Rate Graph", "bpm", "Graphs", "60s", isGraph = true),
+        FieldSpec("elevationGraph", "Elevation Graph", "m", "Graphs", "60s", isGraph = true),
+        FieldSpec("workoutGraph", "Workout Graph", "ERG", "Graphs", "Plan", isGraph = true, trainerOnly = true)
+    )
+
+    fun byId(id: String): FieldSpec =
+        all.firstOrNull { it.id == id } ?: FieldSpec(id, id, "", "Ride", "—")
+
+    fun isGraphField(id: String): Boolean =
+        id == "powerGraph" || id == "hrGraph" || id == "elevationGraph" || id == "workoutGraph"
+
+    fun defaultProfiles(): List<SyncedComputerProfile> = listOf(
+        SyncedComputerProfile(
+            id = "road",
+            name = "Road",
+            pages = listOf(
+                ComputerPageSpec(
+                    hero = "power3s",
+                    showHero = true,
+                    columns = 2,
+                    rows = 3,
+                    grid = listOf("speed", "distanceKm", "hr", "cadence", "time", "grade")
+                ),
+                ComputerPageSpec(
+                    hero = "powerGraph",
+                    showHero = true,
+                    columns = 2,
+                    rows = 3,
+                    grid = listOf("np", "avgPower", "if", "tss", "wkg", "wbal")
+                )
+            )
+        )
+    )
+}
+
 /** Resolves any Form Endurance field ID to (UPPERCASE LABEL, formatted value) from LiveRideSnapshot. */
 object FieldFormatter {
     fun format(fieldId: String, s: LiveRideSnapshot): Pair<String, String> = when (fieldId) {
-        "power" -> "POWER W" to (s.powerWatts?.toString() ?: "--")
-        "power3s" -> "3S POWER W" to ((s.power3sWatts ?: s.powerWatts)?.toString() ?: "--")
-        "avgPower" -> "AVG POWER W" to (s.avgPowerWatts?.toString() ?: "--")
-        "np" -> "NORM POWER W" to (s.normalizedPowerWatts?.toString() ?: "--")
-        "if" -> "INTENSITY IF" to (s.intensityFactor?.let { String.format(Locale.US, "%.2f", it) } ?: "--")
-        "tss" -> "LIVE TSS" to (s.tss?.toInt()?.toString() ?: "--")
-        "wkg" -> "LIVE W/KG" to (s.wPerKg?.let { String.format(Locale.US, "%.2f", it) } ?: "--")
-        "kj", "calories" -> "WORK KJ" to s.workKj.toString()
-        "hr" -> "HEART RATE" to (s.heartRateBpm?.toString() ?: "--")
-        "cadence" -> "CADENCE RPM" to (s.cadenceRpm?.toString() ?: "--")
+        "power" -> "POWER W" to (s.powerWatts?.toString() ?: "—")
+        "power3s" -> "3S POWER W" to ((s.power3sWatts ?: s.powerWatts)?.toString() ?: "—")
+        "avgPower" -> "AVG POWER W" to (s.avgPowerWatts?.toString() ?: "—")
+        "np" -> "NORM POWER W" to (s.normalizedPowerWatts?.toString() ?: "—")
+        "maxPower" -> "MAX POWER W" to (s.maxPowerWatts?.toString() ?: "—")
+        "if" -> "INTENSITY IF" to (s.intensityFactor?.let { String.format(Locale.US, "%.2f", it) } ?: "—")
+        "tss" -> "LIVE TSS" to (s.tss?.toInt()?.toString() ?: "—")
+        "wkg" -> "LIVE W/KG" to (s.wPerKg?.let { String.format(Locale.US, "%.2f", it) } ?: "—")
+        "kj" -> "WORK KJ" to s.workKj.toString()
+        "calories" -> "CALORIES" to s.workKj.toString()
+        "ftp" -> "FTP W" to s.ftpWatts.toString()
+        "lr" -> "L/R BALANCE" to (s.leftBalancePct?.let { "$it/${100 - it}" } ?: "—")
+        "lapPower" -> "LAP POWER W" to "—"
+        "lastLapPower" -> "LAST LAP W" to "—"
+        "target" -> "TARGET W" to (s.workoutProgress?.current?.let { step ->
+            val lo = step.targetMinWatts
+            val hi = step.targetMaxWatts
+            when {
+                lo != null && hi != null && lo != hi -> "$lo–$hi"
+                lo != null -> "$lo"
+                hi != null -> "$hi"
+                else -> "—"
+            }
+        } ?: "—")
+        "remaining" -> "STEP LEFT" to (s.workoutProgress?.let { formatClock(it.stepRemainingSec) } ?: "—")
+        "hr" -> "HEART RATE" to (s.heartRateBpm?.toString() ?: "—")
+        "avgHr" -> "AVG HR BPM" to (s.avgHrBpm?.toString() ?: "—")
+        "maxHr" -> "MAX HR BPM" to (s.maxHrBpm?.toString() ?: "—")
+        "lapHr" -> "LAP HR BPM" to "—"
+        "cadence" -> "CADENCE RPM" to (s.cadenceRpm?.toString() ?: "—")
+        "avgCadence" -> "AVG CADENCE" to (s.avgCadenceRpm?.toString() ?: "—")
         "speed" -> "SPEED KM/H" to String.format(Locale.US, "%.1f", s.speedKmh)
+        "avgSpeed" -> "AVG SPEED" to String.format(Locale.US, "%.1f", s.avgSpeedKmh)
         "distanceKm" -> "DISTANCE KM" to String.format(Locale.US, "%.2f", s.distanceM / 1000.0)
         "ascent" -> "ASCENT M" to s.ascentM.toInt().toString()
-        "elevation" -> "ELEVATION M" to (s.altitudeM?.toInt()?.toString() ?: "--")
-        "grade" -> "GRADE %" to (s.gradePercent?.let { String.format(Locale.US, "%+.1f", it) } ?: "--")
+        "elevation" -> "ELEVATION M" to (s.altitudeM?.toInt()?.toString() ?: "—")
+        "grade" -> "GRADE %" to (s.gradePercent?.let { String.format(Locale.US, "%+.1f", it) } ?: "—")
         "time" -> "MOVING TIME" to formatClock(s.movingSec)
         "lap" -> "LAP" to s.lapCount.toString()
+        "lapTime" -> "LAP TIME" to "—"
+        "lapCadence" -> "LAP CADENCE" to "—"
+        "lapDistanceKm" -> "LAP DIST KM" to "—"
+        "lastLapTime" -> "LAST LAP" to "—"
+        "gear" -> "GEAR" to "—"
         "wbal" -> "W'BAL TANK" to "${s.wBalPercent}%"
-        "vam" -> "CLIMB VAM" to (if (s.liveVamMph > 0) s.liveVamMph.toString() else "--")
-        else -> fieldId.uppercase(Locale.US) to "--"
+        "vam" -> "CLIMB VAM" to (if (s.liveVamMph > 0) s.liveVamMph.toString() else "—")
+        "powerGraph" -> "POWER 60S" to ((s.power3sWatts ?: s.powerWatts)?.let { "$it W" } ?: "—")
+        "hrGraph" -> "HEART RATE 60S" to (s.heartRateBpm?.let { "$it bpm" } ?: "—")
+        "elevationGraph" -> "ELEVATION 60S" to (s.altitudeM?.let { "${it.toInt()} m" } ?: "—")
+        "workoutGraph" -> "WORKOUT" to (s.workoutProgress?.current?.label ?: "FREE RIDE")
+        else -> FieldCatalog.byId(fieldId).label.uppercase(Locale.US) to "—"
     }
 
     private fun formatClock(sec: Int): String {

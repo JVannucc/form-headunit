@@ -96,6 +96,14 @@ class RideRecorderService : Service() {
     private var hrSum = 0L; private var hrCount = 0; private var maxHr = 0
     private var cadSum = 0L; private var cadCount = 0; private var maxCad = 0
 
+    // 60-second rolling HR & Elevation sparkline ring buffers (matching analytics.powerSparkline)
+    private val hrSparkRing = IntArray(60)
+    private var hrSparkIdx = 0
+    private var hrSparkCount = 0
+    private val elevSparkRing = FloatArray(60)
+    private var elevSparkIdx = 0
+    private var elevSparkCount = 0
+
     private val records = mutableListOf<RideRecord>()
     private val trackPreview = mutableListOf<Pair<Double, Double>>()
     private val pauses = mutableListOf<RidePause>()
@@ -274,6 +282,8 @@ class RideRecorderService : Service() {
         powerSum = 0L; powerCount = 0; maxPower = 0; workJoules = 0L
         hrSum = 0L; hrCount = 0; maxHr = 0
         cadSum = 0L; cadCount = 0; maxCad = 0
+        hrSparkRing.fill(0); hrSparkIdx = 0; hrSparkCount = 0
+        elevSparkRing.fill(0f); elevSparkIdx = 0; elevSparkCount = 0
 
         records.clear()
         trackPreview.clear()
@@ -405,6 +415,30 @@ class RideRecorderService : Service() {
         return rideId
     }
 
+    /** Stops and discards the active ride without writing a FIT file or history entry. */
+    fun discardRide() {
+        crashDetector.stop()
+        if (!isRecording) return
+        isRecording = false
+        isPaused = false
+        pauseStartMs = null
+        activeWorkoutName = null
+        activeIntervals = emptyList()
+        records.clear()
+        trackPreview.clear()
+        pauses.clear()
+        laps.clear()
+        hrSparkRing.fill(0); hrSparkIdx = 0; hrSparkCount = 0
+        elevSparkRing.fill(0f); elevSparkIdx = 0; elevSparkCount = 0
+        activeFuelMsg = null
+        activeTurnText = null
+        crashDetected = false
+        crashCountdownSec = 0
+        crashSosDispatched = false
+        releaseWakeLock()
+        emitSnapshot()
+    }
+
     private fun onGpsFix(loc: Location) {
         if (loc.hasAltitude() && loc.accuracy <= 15f) {
             barometer.calibrateFromGps(loc.altitude)
@@ -531,7 +565,17 @@ class RideRecorderService : Service() {
                     npSampleCount++
                 }
             }
-            if (hr != null) { hrSum += hr; hrCount++; if (hr > maxHr) maxHr = hr }
+            if (hr != null) {
+                hrSum += hr; hrCount++; if (hr > maxHr) maxHr = hr
+                hrSparkRing[hrSparkIdx] = hr
+                hrSparkIdx = (hrSparkIdx + 1) % hrSparkRing.size
+                if (hrSparkCount < hrSparkRing.size) hrSparkCount++
+            }
+            if (alt != null) {
+                elevSparkRing[elevSparkIdx] = alt.toFloat()
+                elevSparkIdx = (elevSparkIdx + 1) % elevSparkRing.size
+                if (elevSparkCount < elevSparkRing.size) elevSparkCount++
+            }
             if (cad != null) { cadSum += cad; cadCount++; if (cad > maxCad) maxCad = cad }
 
             records += RideRecord(
@@ -631,17 +675,24 @@ class RideRecorderService : Service() {
                 elapsedSec = if (isRecording) ((System.currentTimeMillis() - startedAtMs) / 1000L).toInt() else 0,
                 distanceM = distanceM,
                 speedKmh = speedMps * 3.6,
+                avgSpeedKmh = if (movingSec > 0) (distanceM / movingSec) * 3.6 else 0.0,
                 powerWatts = bleSensors.activePower(),
                 power3sWatts = p3,
                 avgPowerWatts = if (powerCount > 0) (powerSum / powerCount).toInt() else null,
+                maxPowerWatts = maxPower.takeIf { it > 0 },
                 normalizedPowerWatts = np,
                 intensityFactor = ifVal,
                 tss = tssVal,
                 workKj = (workJoules / 1000L).toInt(),
                 wBalPercent = analytics.wBalPercent,
                 wPerKg = analytics.wattsPerKg(p3),
+                leftBalancePct = bleSensors.leftBalancePct,
+                ftpWatts = profile.ftpWatts,
                 heartRateBpm = bleSensors.activeHeartRate(),
+                avgHrBpm = if (hrCount > 0) (hrSum / hrCount).toInt() else null,
+                maxHrBpm = maxHr.takeIf { it > 0 },
                 cadenceRpm = bleSensors.activeCadence(),
+                avgCadenceRpm = if (cadCount > 0) (cadSum / cadCount).toInt() else null,
                 altitudeM = barometer.currentAltitudeM ?: gps.lastLocation?.takeIf { it.hasAltitude() }?.altitude,
                 gradePercent = currentGradePct,
                 ascentM = barometer.totalAscentM,
@@ -664,10 +715,30 @@ class RideRecorderService : Service() {
                 crashSosDispatched = crashSosDispatched,
                 courseTrack = activeCourseCoords,
                 powerSparkline = analytics.getPowerSparkline(),
+                hrSparkline = getHrSparkline(),
+                elevationSparkline = getElevationSparkline(),
                 trackPreview = trackPreview.toList(),
                 batteryPercent = readBatteryPercent()
             )
         )
+    }
+
+    private fun getHrSparkline(): IntArray {
+        val out = IntArray(hrSparkCount)
+        val start = if (hrSparkCount < hrSparkRing.size) 0 else hrSparkIdx
+        for (i in 0 until hrSparkCount) {
+            out[i] = hrSparkRing[(start + i) % hrSparkRing.size]
+        }
+        return out
+    }
+
+    private fun getElevationSparkline(): FloatArray {
+        val out = FloatArray(elevSparkCount)
+        val start = if (elevSparkCount < elevSparkRing.size) 0 else elevSparkIdx
+        for (i in 0 until elevSparkCount) {
+            out[i] = elevSparkRing[(start + i) % elevSparkRing.size]
+        }
+        return out
     }
 
     private fun startForegroundNotification() {

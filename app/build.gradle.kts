@@ -12,8 +12,8 @@ android {
         // Supports Galaxy S8 (API 28), S9 (API 29), Pixel 3 (API 31), Pixel 7/Pro (API 34+)
         minSdk = 28
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "1.0.0"
     }
 
     buildTypes {

@@ -45,20 +45,37 @@ class TrackMapView(context: Context) : View(context) {
     }
     private val posPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = FormTheme.ACCENT }
     private val sparkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = FormTheme.INK
+        color = FormTheme.ACCENT
         style = Paint.Style.STROKE
-        strokeWidth = 3f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        strokeWidth = 2f * context.resources.displayMetrics.density
     }
     private val sparkFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = FormTheme.SPARK_FILL
         style = Paint.Style.FILL
     }
-    private val dividerPaint = Paint().apply { color = FormTheme.LINE; strokeWidth = 2f }
+    private val dividerPaint = Paint().apply {
+        color = FormTheme.LINE
+        strokeWidth = 1f * context.resources.displayMetrics.density
+    }
+    private val refLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.parseColor("#1A222A")
+        style = Paint.Style.STROKE
+        strokeWidth = 1f * context.resources.displayMetrics.density
+    }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = FormTheme.MUTED
-        textSize = 24f
-        typeface = Typeface.DEFAULT_BOLD
+        textSize = 10f * context.resources.displayMetrics.scaledDensity
+        typeface = FormTheme.fontBold
+        letterSpacing = 0.12f
+    }
+    private val waitingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = FormTheme.DIM
+        textSize = 10.5f * context.resources.displayMetrics.scaledDensity
+        typeface = FormTheme.fontBold
         letterSpacing = 0.14f
+        textAlign = Paint.Align.CENTER
     }
 
     fun update(
@@ -82,10 +99,13 @@ class TrackMapView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
+        val densityTop = resources.displayMetrics.density
+        val padTopH = 14f * densityTop
         val mapH = h * 0.66f
         val header = if (offCourseM > 50.0) "OFF COURSE (${offCourseM.toInt()} m)" else if (coursePoints.isNotEmpty()) "GPX ROUTE" else "GPS TRACK"
+        labelPaint.typeface = FormTheme.fontBold
         labelPaint.color = if (offCourseM > 50.0) FormTheme.ALERT_RED else FormTheme.MUTED
-        canvas.drawText(header, 28f, 44f, labelPaint)
+        canvas.drawText(header, padTopH, 18f * densityTop, labelPaint)
         labelPaint.color = FormTheme.MUTED
 
         val boundsSrc = if (coursePoints.size >= 2) coursePoints else trackPoints
@@ -136,7 +156,7 @@ class TrackMapView(context: Context) : View(context) {
             }
             canvas.drawCircle(cx, cy, 9f, posPaint)
             canvas.restore()
-            canvas.drawText(header, 28f, 44f, labelPaint)
+            canvas.drawText(header, padTopH, 18f * densityTop, labelPaint)
         } else if (boundsSrc.size >= 2) {
             var minLat = Double.MAX_VALUE; var maxLat = -Double.MAX_VALUE
             var minLon = Double.MAX_VALUE; var maxLon = -Double.MAX_VALUE
@@ -181,23 +201,32 @@ class TrackMapView(context: Context) : View(context) {
                 canvas.drawCircle(lx, ly, 9f, posPaint)
             }
         } else {
-            canvas.drawText("WAITING FOR GPS", 28f, mapH / 2f, labelPaint)
+            waitingPaint.typeface = FormTheme.fontBold
+            canvas.drawText("WAITING FOR GPS", w * 0.5f, mapH * 0.52f, waitingPaint)
         }
 
         canvas.drawLine(0f, mapH, w, mapH, dividerPaint)
 
-        val sparkTop = mapH + 46f
-        val sparkBottom = h - 20f
-        val sparkH = (sparkBottom - sparkTop).coerceAtLeast(40f)
-        canvas.drawText("60S POWER", 28f, mapH + 34f, labelPaint)
+        val density = resources.displayMetrics.density
+        val padH = 14f * density
+        val sparkTop = mapH + 28f * density
+        val sparkBottom = h - 14f * density
+        val sparkH = (sparkBottom - sparkTop).coerceAtLeast(36f * density)
+        labelPaint.typeface = FormTheme.fontBold
+        canvas.drawText("60S POWER", padH, mapH + 18f * density, labelPaint)
 
-        val maxW = max((sparkline.maxOrNull() ?: ftpWatts).toFloat(), ftpWatts * 1.25f)
-        if (sparkline.size >= 2) {
+        // Subtle horizontal midpoint reference line
+        val midY = sparkTop + sparkH * 0.5f
+        canvas.drawLine(padH, midY, w - padH, midY, refLinePaint)
+
+        val hasPositivePower = sparkline.size >= 2 && sparkline.any { it > 0 }
+        if (hasPositivePower) {
+            val maxW = max((sparkline.maxOrNull() ?: ftpWatts).toFloat(), ftpWatts * 1.25f)
             path.reset()
             fillPath.reset()
-            val stepX = (w - 32f) / (sparkline.size - 1).coerceAtLeast(1)
+            val stepX = (w - padH * 2f) / (sparkline.size - 1).coerceAtLeast(1)
             sparkline.forEachIndexed { i, watts ->
-                val sx = 16f + i * stepX
+                val sx = padH + i * stepX
                 val sy = sparkBottom - (watts / maxW).coerceIn(0f, 1f) * sparkH
                 if (i == 0) {
                     path.moveTo(sx, sy)
@@ -214,6 +243,9 @@ class TrackMapView(context: Context) : View(context) {
             }
             canvas.drawPath(fillPath, sparkFillPaint)
             canvas.drawPath(path, sparkPaint)
+        } else {
+            waitingPaint.typeface = FormTheme.fontBold
+            canvas.drawText("WAITING FOR POWER", w * 0.5f, midY + 4f * density, waitingPaint)
         }
     }
 }

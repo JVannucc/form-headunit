@@ -6,14 +6,22 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Typeface
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -25,32 +33,43 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
+import androidx.core.widget.TextViewCompat
+import com.formendurance.headunit.model.ComputerPageSpec
+import com.formendurance.headunit.model.FieldCatalog
+import com.formendurance.headunit.model.FieldFormatter
 import com.formendurance.headunit.model.LiveRideSnapshot
+import com.formendurance.headunit.model.SyncedComputerProfile
 import com.formendurance.headunit.model.SyncedWorkout
+import com.formendurance.headunit.sensors.RadarLightMode
 import com.formendurance.headunit.sensors.ScannedBleDevice
 import com.formendurance.headunit.service.RideRecorderService
 import com.formendurance.headunit.sync.BleCompanionServer
 import com.formendurance.headunit.sync.LocalStore
+import com.formendurance.headunit.sync.SavedBleDevice
 import com.formendurance.headunit.trainer.TrainerRemoteClient
 import com.formendurance.headunit.trainer.TrainerRemoteSnapshot
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 /**
- * Pro-grade 4-page pure-black (#000000) AMOLED Bike Computer Activity:
- *  - Boots directly into Today's Workout (Kiosk Home Launcher)
- *  - Page 0: Power Arc Target Gauge + Step Countdown + Next Step + Interval Graph
- *  - Page 1: 8-field Pro Metrics Grid (Speed, 3s Power, HR, Cadence, Dist, Time, Elev, Grade)
- *  - Page 2: Deep Analytics & Live Climb (NP, IF, TSS, kJ, W'bal %, VAM, W/kg, Avg Power)
- *  - Page 3: GPS Breadcrumb Track + 60s Live Power Sparkline
- *  - Full-height right-edge RadarOverlayView over all 4 pages
+ * Form Head Unit — dedicated OLED bike computer shell.
  *
- * Physical Buttons:
- *  - Volume Up / Down      : Switch pages
- *  - Long Vol Up           : Manual Lap
- *  - Long Vol Down         : Toggle DJI Osmo Action 4 recording
+ * Editorial shell tabs (edge-to-edge monochrome bottom nav, #06090C ground):
+ *  - Overview.   : Hero session card, Free ride, GPX Route & Screen Profile chips, This week
+ *  - Activities. : Synced & pending rides with rich Ride Detail breakdown
+ *  - Screens.    : WYSIWYG Data Screens editor & grouped Field Picker (POWER/HEART/RIDE/GRAPHS)
+ *  - Trainer     : Smart-trainer remote control over local relay
+ *  - Sensors.    : Grouped BLE sensors, Rear Radar tail light, DJI Osmo Action 4 remote
+ *
+ * Live Ride HUD (#000000 pure OLED black, ~90% glanceable data):
+ *  - Page 0      : Power Arc Target Gauge + Interval Graph (default on structured workouts)
+ *  - Pages 1..N  : Dynamic custom data screens (Hero + 1–2 cols × 2–4 rows + live 60s graphs)
+ *  - Page N+1    : GPS Track, GPX Course & 60s Power Sparkline
+ *  - Swipe left/right, tap, or Vol± to flip pages; Long Vol+ = Lap; Long Vol- = DJI Rec
+ *  - Minimal gloved bottom ride bar (Lap / More / Pause) + collapsible Quick Drawer
  */
 class HeadUnitActivity : AppCompatActivity() {
 
@@ -61,68 +80,115 @@ class HeadUnitActivity : AppCompatActivity() {
     private lateinit var trainerRemote: TrainerRemoteClient
     private var recorder: RideRecorderService? = null
 
+    private val uiHandler = Handler(Looper.getMainLooper())
     private var currentSnap = LiveRideSnapshot()
     private var cachedProfile = com.formendurance.headunit.model.AthleteProfile()
     private var syncStatus = "BLE Ready"
-    private var ridePage = 0 // 0..3
-    private var showingSettings = false
+    private var ridePage = 0
     private var showingTrainerRemote = false
+    private var showingDjiSheet = false
+    private var currentMainTab = "overview"
     private var lastTrainerSnap = TrainerRemoteSnapshot()
 
-    // Trainer remote widgets
-    private lateinit var trainerView: LinearLayout
-    private lateinit var trainerStatusText: TextView
-    private lateinit var trainerGauge: PowerArcGaugeView
-    private lateinit var trainerMetricsText: TextView
-    private lateinit var trainerPauseBtn: Button
+    // Computer profiles state
+    private var computerProfiles: MutableList<SyncedComputerProfile> = mutableListOf()
+    private var activeProfileIndex = 0
+    private var editingPageIndex = 0
+    private var returnToRideAfterEdit = false
 
-    private lateinit var statusBarText: TextView
-    private lateinit var lightModeButton: TextView
-    private lateinit var djiButton: TextView
-    private lateinit var pageDotsText: TextView
+    // Sensors scan state
+    private var isScanningSensors = false
+    private var lastScannedDevices: List<ScannedBleDevice> = emptyList()
+
+    // Top bar & chrome
+    private lateinit var topBar: LinearLayout
+    private lateinit var topBarLeftText: TextView
+    private lateinit var topBarRightText: TextView
+    private lateinit var djiRecBadge: TextView
+    private lateinit var rideZoneBar: View
+    private lateinit var contentHost: FrameLayout
     private lateinit var climbBannerText: TextView
     private lateinit var climbProView: ClimbProView
-    private lateinit var courseBtn: Button
     private lateinit var radarOverlay: RadarOverlayView
     private lateinit var splashOverlay: FormSplashOverlayView
     private var selectedCourseIndex = -1 // -1 = no GPX course loaded
     private var liveTrackEnabled = true
     private var lastLiveRelaySec = -1
 
+    // Persistent Edge-to-Edge Bottom Nav Bar
+    private data class NavTabHolder(
+        val key: String,
+        val col: LinearLayout,
+        val pill: FrameLayout,
+        val icon: NavIconView,
+        val label: TextView
+    )
+    private lateinit var bottomNavBar: LinearLayout
+    private val navTabs = mutableListOf<NavTabHolder>()
+
     // Screens
     private lateinit var outerFrame: FrameLayout
     private lateinit var mainCol: LinearLayout
     private lateinit var homeView: LinearLayout
     private lateinit var rideView: LinearLayout
-    private lateinit var settingsView: LinearLayout
+    private lateinit var activitiesView: ActivitiesScreenView
+    private lateinit var screensView: ScreensEditorView
+    private lateinit var sensorsView: SensorsScreenView
+    private lateinit var trainerView: LinearLayout
     private lateinit var djiSheetView: LinearLayout
+
+    // Trainer remote widgets
+    private lateinit var trainerStatusText: TextView
+    private lateinit var trainerGauge: PowerArcGaugeView
+    private lateinit var trainerMetricsText: TextView
+    private lateinit var trainerPauseBtn: Button
+
+    // DJI sheet widgets
     private lateinit var djiSheetStatus: TextView
     private lateinit var djiRecBigBtn: Button
     private lateinit var djiPreviewSurface: android.view.SurfaceView
     private lateinit var djiPreviewBtn: Button
-    private lateinit var historyView: LinearLayout
-    private lateinit var historyListContainer: LinearLayout
-    private lateinit var historyDetailContainer: LinearLayout
-    private lateinit var historyHeaderEyebrow: TextView
-    private lateinit var historyHeaderTitle: TextView
-    private lateinit var historyBackBtn: Button
-    private var showingRideDetail = false
 
     // Home widgets (Editorial Form Overview 1:1)
     private lateinit var homeDateText: TextView
     private lateinit var heroSessionCard: EditorialHeroCardView
     private lateinit var freeRideSubtitleText: TextView
+    private lateinit var routesChipText: TextView
+    private lateinit var profileChipText: TextView
     private lateinit var weekDoneText: TextView
     private lateinit var weekRightText: TextView
     private lateinit var weekRightLabel: TextView
     private lateinit var weekProgressFill: View
-    private lateinit var navRoutesLabel: TextView
 
-    // 4 Ride Pages
+    // Ride HUD pages & bindings
+    private lateinit var pageHost: SwipeFrameLayout
     private lateinit var page0Workout: LinearLayout
-    private lateinit var page1Metrics: LinearLayout
-    private lateinit var page2Analytics: LinearLayout
     private lateinit var page3Track: TrackMapView
+    private lateinit var pageIndicatorRow: LinearLayout
+
+    private sealed class DynamicCellBinding(val fieldId: String) {
+        class Metric(
+            fieldId: String,
+            val labelView: TextView,
+            val valueView: TextView,
+            val unitView: TextView? = null
+        ) : DynamicCellBinding(fieldId)
+
+        class LiveGraph(
+            fieldId: String,
+            val kind: LiveMetricGraphView.MetricKind,
+            val graphView: LiveMetricGraphView
+        ) : DynamicCellBinding(fieldId)
+
+        class WorkoutMiniGraph(
+            fieldId: String,
+            val titleView: TextView,
+            val graphView: WorkoutGraphView
+        ) : DynamicCellBinding(fieldId)
+    }
+
+    private val dynamicPageViews = mutableListOf<LinearLayout>()
+    private val dynamicBindings = mutableListOf<DynamicCellBinding>()
 
     // Page 0 widgets
     private lateinit var stepLabelText: TextView
@@ -132,32 +198,24 @@ class HeadUnitActivity : AppCompatActivity() {
     private lateinit var rideGraphView: WorkoutGraphView
     private lateinit var miniFooterText: TextView
 
-    // Page 1 cells
-    private lateinit var cellSpeed: TextView
-    private lateinit var cellPower: TextView
-    private lateinit var cellHr: TextView
-    private lateinit var cellCadence: TextView
-    private lateinit var cellDistance: TextView
-    private lateinit var cellTime: TextView
-    private lateinit var cellElevation: TextView
-    private lateinit var cellGrade: TextView
+    // Minimal Gloved Bottom Ride Bar
+    private lateinit var rideLeftBtn: Button
+    private lateinit var rideMoreBtnWrap: FrameLayout
+    private lateinit var rideMoreBtn: Button
+    private lateinit var rideMoreDot: View
+    private lateinit var rideRightBtn: Button
 
-    // Page 2 analytics cells
-    private lateinit var cellNp: TextView
-    private lateinit var cellIf: TextView
-    private lateinit var cellTss: TextView
-    private lateinit var cellKj: TextView
-    private lateinit var cellWbal: TextView
-    private lateinit var cellVam: TextView
-    private lateinit var cellWkg: TextView
-    private lateinit var cellAvgPwr: TextView
-
-    private lateinit var pauseBtn: Button
-    private lateinit var liveBtn: Button
-
-    // Settings
-    private lateinit var scanListContainer: LinearLayout
-    private lateinit var radarHexText: TextView
+    // Collapsible Quick Drawer overlay
+    private lateinit var quickDrawerScrim: FrameLayout
+    private lateinit var drawerBellBtn: Button
+    private lateinit var drawerFieldsBtn: Button
+    private lateinit var drawerLiveBtn: Button
+    private lateinit var drawerLightBtn: Button
+    private lateinit var drawerDjiBtn: Button
+    private lateinit var drawerDiscardBtn: Button
+    private var quickDrawerOpen = false
+    private var armedDiscardRide = false
+    private val autoDismissDrawerRunnable = Runnable { setQuickDrawerOpen(false) }
 
     private var volDownHandledLong = false
     private var volUpHandledLong = false
@@ -179,6 +237,7 @@ class HeadUnitActivity : AppCompatActivity() {
                     }
                 )
             }
+            if (currentMainTab == "sensors") renderSensorsView(force = true)
         }
         override fun onServiceDisconnected(name: ComponentName?) { recorder = null }
     }
@@ -204,13 +263,20 @@ class HeadUnitActivity : AppCompatActivity() {
 
         trainerRemote = TrainerRemoteClient(
             onState = { snap -> renderTrainerSnapshot(snap) },
-            onError = { err -> trainerStatusText.text = "TRAINER • $err" }
+            onError = { err -> trainerStatusText.text = "TRAINER · $err" }
         )
 
         companionServer = BleCompanionServer(
             context = this,
             store = store,
-            onWorkoutsUpdated = { refreshHomeWorkout() },
+            onWorkoutsUpdated = {
+                loadOrInitComputerProfiles()
+                rebuildDynamicRidePages()
+                refreshHomeWorkout()
+                if (currentMainTab == "activities") refreshActivitiesView()
+                if (currentMainTab == "screens") bindScreensEditor(midRide = returnToRideAfterEdit)
+                if (currentMainTab == "sensors") renderSensorsView(force = true)
+            },
             onStatusChanged = { s -> runOnUiThread { syncStatus = s; renderStatusBar() } },
             onTrainerLinkReceived = { origin, code, secret ->
                 openTrainerRemote(origin, code, secret)
@@ -244,13 +310,13 @@ class HeadUnitActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         if (!currentSnap.isRecording && !showingTrainerRemote) {
-            // Instant-wake Deep Sleep: stops GPS/Barometer/BLE sensors when screen is off & idle
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             recorder?.enterStandbyIfIdle()
         }
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacks(autoDismissDrawerRunnable)
         djiPreview.stopPreview()
         offlineMaps.closeAll()
         trainerRemote.stop()
@@ -262,6 +328,23 @@ class HeadUnitActivity : AppCompatActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) hideSystemBars()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        when {
+            quickDrawerOpen -> setQuickDrawerOpen(false)
+            showingDjiSheet -> toggleDjiSheet(false)
+            screensView.visibility == View.VISIBLE && screensView.dismissSheets() -> Unit
+            screensView.visibility == View.VISIBLE && returnToRideAfterEdit -> {
+                returnToRideAfterEdit = false
+                showRideScreen()
+            }
+            activitiesView.visibility == View.VISIBLE && activitiesView.backToList() -> Unit
+            showingTrainerRemote -> closeTrainerRemote()
+            !currentSnap.isRecording && currentMainTab != "overview" -> selectMainTab("overview")
+            else -> super.onBackPressed()
+        }
     }
 
     private fun hideSystemBars() {
@@ -389,111 +472,177 @@ class HeadUnitActivity : AppCompatActivity() {
         return super.onKeyUp(keyCode, event)
     }
 
+    // ── Computer Profiles State ───────────────────────────────────────────────
+
+    private fun totalRidePages(): Int = 2 + activeComputerProfile().pages.size
+
     private fun cycleRidePage(delta: Int) {
-        ridePage = (ridePage + delta + 4) % 4
+        val total = totalRidePages().coerceAtLeast(1)
+        ridePage = ((ridePage + delta) % total + total) % total
         updateRidePageVisibility()
+        if (ridePage == total - 1 && currentSnap.isRecording) {
+            page3Track.update(
+                currentSnap.trackPreview,
+                currentSnap.powerSparkline,
+                cachedProfile.ftpWatts,
+                currentSnap.courseTrack,
+                currentSnap.climbPro?.offCourseMeters ?: 0.0
+            )
+        }
+    }
+
+    private fun loadOrInitComputerProfiles() {
+        val loaded = store.loadComputerProfiles()
+        computerProfiles = if (loaded.isNotEmpty()) {
+            loaded.toMutableList()
+        } else {
+            FieldCatalog.defaultProfiles().toMutableList()
+        }
+        if (activeProfileIndex !in computerProfiles.indices) activeProfileIndex = 0
+        val pages = activeComputerProfile().pages
+        if (editingPageIndex !in pages.indices) editingPageIndex = 0
+    }
+
+    private fun activeComputerProfile(): SyncedComputerProfile {
+        if (computerProfiles.isEmpty()) {
+            computerProfiles = FieldCatalog.defaultProfiles().toMutableList()
+        }
+        return computerProfiles[activeProfileIndex.coerceIn(0, computerProfiles.lastIndex)]
+    }
+
+    private fun updateProfileChip() {
+        if (::profileChipText.isInitialized) {
+            profileChipText.text = "Screens · ${activeComputerProfile().name}"
+        }
     }
 
     // ── UI Construction ───────────────────────────────────────────────────────
 
     private fun buildUi() {
+        loadOrInitComputerProfiles()
         outerFrame = FrameLayout(this).apply { setBackgroundColor(FormTheme.GROUND) }
 
         mainCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(FormTheme.GROUND)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setPadding(0, dp(6), 0, 0)
         }
 
-        val topBar = LinearLayout(this).apply {
+        // Clean top telemetry strip (zero idle button clutter; DJI REC pill only when recording)
+        topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(6))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(28))
+            setPadding(dp(16), 0, dp(16), 0)
         }
-        statusBarText = TextView(this).apply {
+        topBarLeftText = TextView(this).apply {
+            text = "FORM"
             setTextColor(FormTheme.MUTED)
-            textSize = 11.5f
+            textSize = 11f
             typeface = FormTheme.fontMedium
             fontFeatureSettings = "tnum"
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnLongClickListener { toggleSettings(true); true }
-        }
-        lightModeButton = TextView(this).apply {
-            text = "LIGHT DAY"
-            textSize = 10f
-            typeface = FormTheme.fontBold
-            letterSpacing = 0.08f
-            setTextColor(FormTheme.MUTED)
-            setPadding(dp(9), dp(5), dp(9), dp(5))
-            background = keyBg(FormTheme.BTN_BG, FormTheme.BTN_BORDER, radiusDp = 8)
-            setOnClickListener {
-                val next = recorder?.bleSensors?.cycleRadarLightMode()
-                if (next != null) {
-                    lightModeButton.text = "LIGHT ${next.label}"
-                    recorder?.audioCues?.intervalCountdown()
-                }
+            setOnLongClickListener {
+                if (!currentSnap.isRecording) selectMainTab("sensors")
+                true
             }
         }
-        djiButton = TextView(this).apply {
-            text = "DJI --"
+        topBarRightText = TextView(this).apply {
+            text = ""
+            setTextColor(FormTheme.MUTED)
+            textSize = 10.5f
+            typeface = FormTheme.fontMedium
+            fontFeatureSettings = "tnum"
+            maxLines = 1
+            setPadding(dp(8), 0, 0, 0)
+        }
+        djiRecBadge = TextView(this).apply {
+            text = "REC 00:00"
             textSize = 10f
             typeface = FormTheme.fontBold
             letterSpacing = 0.08f
-            setTextColor(FormTheme.MUTED)
-            setPadding(dp(9), dp(5), dp(9), dp(5))
-            background = keyBg(FormTheme.BTN_BG, FormTheme.BTN_BORDER, radiusDp = 8)
-            setOnClickListener { recorder?.toggleDjiRecording() }
-            setOnLongClickListener { toggleDjiSheet(true); true }
+            fontFeatureSettings = "tnum"
+            setTextColor(FormTheme.WHITE)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = FormTheme.surfaceDrawable(this@HeadUnitActivity, FormTheme.ALERT_RED, null, 999f, 0f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(8) }
+            visibility = View.GONE
+            setOnClickListener { toggleDjiSheet(true) }
         }
-        topBar.addView(statusBarText)
-        topBar.addView(lightModeButton)
-        topBar.addView(spacer(dp(6)))
-        topBar.addView(djiButton)
+        topBar.addView(topBarLeftText)
+        topBar.addView(topBarRightText)
+        topBar.addView(djiRecBadge)
         mainCol.addView(topBar)
 
-        // Live ClimbPro-style banner (hidden unless climbing!)
+        // Restrained 3dp full-width semantic power zone bar (visible only during live ride)
+        rideZoneBar = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(3))
+            setBackgroundColor(FormTheme.BAR_TRACK)
+            visibility = View.GONE
+        }
+        mainCol.addView(rideZoneBar)
+
+        // Priority alert banner (Crash SOS > Turn-by-Turn > Fuel > Live Climb)
         climbBannerText = TextView(this).apply {
             text = ""
             setTextColor(FormTheme.ACCENT)
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
+            textSize = 12.5f
+            typeface = FormTheme.fontBold
             gravity = Gravity.CENTER
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
             background = keyBg(FormTheme.PAD_BG, FormTheme.ACCENT)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(dp(12), dp(4), dp(12), dp(4)) }
             visibility = View.GONE
         }
         mainCol.addView(climbBannerText)
 
-        // Garmin ClimbPro-style hill profile (auto-appears when approaching/on a GPX climb)
+        // Garmin ClimbPro-style hill profile (auto-appears on GPX climb)
         climbProView = ClimbProView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(148))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(148)).apply {
+                setMargins(dp(12), dp(4), dp(12), 0)
+            }
             visibility = View.GONE
         }
         mainCol.addView(climbProView)
 
-        val contentHost = FrameLayout(this).apply {
+        contentHost = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            setPadding(dp(16), 0, dp(16), 0)
         }
         mainCol.addView(contentHost)
 
         buildHomeView()
         buildRideView()
-        buildSettingsView()
+        buildModularTabViews()
         buildTrainerRemoteView()
         buildDjiSheetView()
-        buildHistoryView()
+        buildBottomNavBar()
+        buildQuickDrawerOverlay()
 
         contentHost.addView(homeView)
         contentHost.addView(rideView)
-        contentHost.addView(settingsView)
+        contentHost.addView(activitiesView)
+        contentHost.addView(screensView)
+        contentHost.addView(sensorsView)
         contentHost.addView(trainerView)
         contentHost.addView(djiSheetView)
-        contentHost.addView(historyView)
+
         rideView.visibility = View.GONE
-        settingsView.visibility = View.GONE
+        activitiesView.visibility = View.GONE
+        screensView.visibility = View.GONE
+        sensorsView.visibility = View.GONE
         trainerView.visibility = View.GONE
         djiSheetView.visibility = View.GONE
-        historyView.visibility = View.GONE
+
+        mainCol.addView(bottomNavBar)
 
         radarOverlay = RadarOverlayView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -510,10 +659,284 @@ class HeadUnitActivity : AppCompatActivity() {
         }
 
         outerFrame.addView(mainCol)
+        outerFrame.addView(quickDrawerScrim)
         outerFrame.addView(radarOverlay)
         outerFrame.addView(splashOverlay)
         setContentView(outerFrame)
+        selectMainTab("overview")
     }
+
+    private fun buildModularTabViews() {
+        activitiesView = ActivitiesScreenView(
+            context = this,
+            onDeleteRide = { rideId ->
+                store.deleteRideHistory(rideId)
+                refreshHomeWorkout()
+                refreshActivitiesView()
+            }
+        ).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        screensView = ScreensEditorView(
+            context = this,
+            onProfilesChanged = { updated, activeIdx ->
+                computerProfiles = updated.toMutableList()
+                activeProfileIndex = activeIdx.coerceIn(0, computerProfiles.lastIndex)
+                store.saveComputerProfiles(computerProfiles, fromLocalEdit = true)
+                rebuildDynamicRidePages()
+                updateProfileChip()
+            },
+            onDoneMidRide = {
+                returnToRideAfterEdit = false
+                showRideScreen()
+            }
+        ).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        sensorsView = SensorsScreenView(
+            context = this,
+            onToggleScan = { start ->
+                if (start) {
+                    isScanningSensors = true
+                    lastScannedDevices = emptyList()
+                    renderSensorsView(force = true)
+                    recorder?.bleSensors?.startScan { devices ->
+                        runOnUiThread {
+                            lastScannedDevices = devices
+                            if (currentMainTab == "sensors") renderSensorsView()
+                        }
+                    }
+                } else {
+                    stopSensorsScan()
+                    renderSensorsView(force = true)
+                }
+            },
+            onPairDevice = { d ->
+                val canonicalRole = when (d.kind) {
+                    "DJI" -> "dji"
+                    "RADAR" -> "radar"
+                    "HR" -> "heartRate"
+                    "PWR" -> "power"
+                    else -> "speedCadence"
+                }
+                store.addOrUpdateDevice(
+                    SavedBleDevice(
+                        id = d.address,
+                        name = d.name,
+                        role = canonicalRole,
+                        macAddress = d.address
+                    )
+                )
+                when (d.kind) {
+                    "DJI" -> recorder?.djiRemote?.connect(d.address)
+                    "RADAR" -> recorder?.bleSensors?.connectSensor("radar", d.address)
+                    "HR" -> recorder?.bleSensors?.connectSensor("hr", d.address)
+                    "PWR" -> recorder?.bleSensors?.connectSensor("pwr", d.address)
+                    else -> recorder?.bleSensors?.connectSensor("csc", d.address)
+                }
+                recorder?.audioCues?.intervalCountdown()
+                renderSensorsView(force = true)
+            },
+            onForgetDevice = { dev ->
+                store.removeDevice(dev.id)
+                if (dev.macAddress != null) store.removeDevice(dev.macAddress)
+                if (dev.role == "dji") recorder?.djiRemote?.disconnect()
+                renderSensorsView(force = true)
+            },
+            onSelectRadarLightMode = { mode ->
+                recorder?.bleSensors?.setRadarLightMode(mode)
+                recorder?.audioCues?.intervalCountdown()
+                updateDrawerState()
+                renderSensorsView(force = true)
+            },
+            onOpenDjiRemote = { toggleDjiSheet(true) }
+        ).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+    }
+
+    private fun stopSensorsScan() {
+        isScanningSensors = false
+        recorder?.bleSensors?.stopScan()
+    }
+
+    private fun refreshActivitiesView() {
+        val entries = store.loadRideHistory()
+        val pendingIds = store.listPendingFits().map { it.nameWithoutExtension }.toSet()
+        activitiesView.render(entries, pendingIds)
+    }
+
+    private fun bindScreensEditor(midRide: Boolean) {
+        val pages = activeComputerProfile().pages
+        editingPageIndex = editingPageIndex.coerceIn(0, pages.lastIndex.coerceAtLeast(0))
+        screensView.bind(
+            profiles = computerProfiles,
+            activeProfileIndex = activeProfileIndex,
+            initialPageIndex = editingPageIndex,
+            midRide = midRide
+        )
+    }
+
+    private fun renderSensorsView(force: Boolean = false) {
+        if (!::sensorsView.isInitialized) return
+        val s = currentSnap
+        val lightMode = recorder?.bleSensors?.radarLightMode ?: RadarLightMode.DAY_FLASH
+        sensorsView.render(
+            SensorsViewState(
+                savedDevices = store.loadSavedDevices(),
+                scannedDevices = lastScannedDevices,
+                isScanning = isScanningSensors,
+                powerConnected = s.powerConnected,
+                hrConnected = s.hrConnected,
+                radarConnected = s.radarConnected,
+                djiState = s.djiState,
+                livePowerWatts = s.power3sWatts ?: s.powerWatts,
+                liveHrBpm = s.heartRateBpm,
+                liveCadenceRpm = s.cadenceRpm,
+                radarLightMode = lightMode,
+                radarTargetCount = s.radarTargets.size
+            ),
+            force = force
+        )
+    }
+
+    // ── Edge-to-Edge Persistent Monochrome Bottom Navbar ──────────────────────
+
+    private fun buildBottomNavBar() {
+        bottomNavBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(FormTheme.GROUND)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val hairline = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
+            setBackgroundColor(FormTheme.LINE)
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(10), dp(4), dp(14))
+        }
+        navTabs.clear()
+
+        fun addTab(key: String, kind: NavIconView.Kind, title: String, onTap: () -> Unit) {
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onTap() }
+            }
+            val pill = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(56), dp(32))
+            }
+            val icon = NavIconView(this, kind, FormTheme.DIM).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
+            }
+            pill.addView(icon)
+            val lbl = TextView(this).apply {
+                text = title
+                setTextColor(FormTheme.DIM)
+                textSize = 10.5f
+                typeface = FormTheme.fontRegular
+                gravity = Gravity.CENTER_HORIZONTAL
+                textAlignment = View.TEXT_ALIGNMENT_CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                setPadding(0, dp(4), 0, 0)
+                maxLines = 1
+            }
+            col.addView(pill)
+            col.addView(lbl)
+            row.addView(col)
+            navTabs += NavTabHolder(key, col, pill, icon, lbl)
+        }
+
+        addTab("overview", NavIconView.Kind.OVERVIEW, "Overview") { selectMainTab("overview") }
+        addTab("activities", NavIconView.Kind.ACTIVITIES, "Activities") { selectMainTab("activities") }
+        addTab("screens", NavIconView.Kind.SCREENS, "Screens") {
+            returnToRideAfterEdit = false
+            selectMainTab("screens")
+        }
+        addTab("trainer", NavIconView.Kind.TRAINER, "Trainer") {
+            val saved = store.loadTrainerLink()
+            if (saved != null) openTrainerRemote(saved.first, saved.second, saved.third)
+            else openTrainerRemote("https://app.formendurance.com", "", "")
+        }
+        addTab("sensors", NavIconView.Kind.SENSORS, "Sensors") { selectMainTab("sensors") }
+
+        bottomNavBar.addView(hairline)
+        bottomNavBar.addView(row)
+    }
+
+    private fun updateBottomNavHighlight(activeKey: String) {
+        val activePillBg = GradientDrawable().apply {
+            setColor(FormTheme.NAV_ACTIVE_PILL)
+            cornerRadius = dp(999).toFloat()
+        }
+        for (t in navTabs) {
+            val isActive = t.key == activeKey
+            t.pill.background = if (isActive) activePillBg else null
+            t.icon.setIconColor(if (isActive) FormTheme.INK else FormTheme.DIM)
+            t.label.setTextColor(if (isActive) FormTheme.INK else FormTheme.DIM)
+            t.label.typeface = if (isActive) FormTheme.fontSemiBold else FormTheme.fontRegular
+        }
+    }
+
+    private fun selectMainTab(tab: String) {
+        if (currentMainTab == "sensors" && tab != "sensors") {
+            stopSensorsScan()
+        }
+        currentMainTab = tab
+        showingTrainerRemote = false
+        showingDjiSheet = false
+        setQuickDrawerOpen(false)
+        setScreenGround(FormTheme.GROUND)
+        topBar.setPadding(dp(16), 0, dp(16), 0)
+        rideZoneBar.visibility = View.GONE
+        climbBannerText.visibility = View.GONE
+        climbProView.visibility = View.GONE
+        contentHost.setPadding(dp(16), 0, dp(16), 0)
+
+        homeView.visibility = if (tab == "overview") View.VISIBLE else View.GONE
+        activitiesView.visibility = if (tab == "activities") View.VISIBLE else View.GONE
+        screensView.visibility = if (tab == "screens") View.VISIBLE else View.GONE
+        sensorsView.visibility = if (tab == "sensors") View.VISIBLE else View.GONE
+        rideView.visibility = View.GONE
+        trainerView.visibility = View.GONE
+        djiSheetView.visibility = View.GONE
+
+        val showNav = !(tab == "screens" && returnToRideAfterEdit)
+        bottomNavBar.visibility = if (showNav) View.VISIBLE else View.GONE
+        updateBottomNavHighlight(tab)
+        renderStatusBar()
+
+        when (tab) {
+            "overview" -> refreshHomeWorkout()
+            "activities" -> refreshActivitiesView()
+            "screens" -> bindScreensEditor(midRide = returnToRideAfterEdit)
+            "sensors" -> renderSensorsView(force = true)
+        }
+    }
+
+    // ── Overview Screen ───────────────────────────────────────────────────────
 
     private fun buildHomeView() {
         homeView = LinearLayout(this).apply {
@@ -523,14 +946,14 @@ class HeadUnitActivity : AppCompatActivity() {
 
         val scrollContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(4), 0, dp(12))
+            setPadding(0, dp(4), 0, dp(16))
         }
 
         // 1. Editorial header: "Sun, 6 Dec" + "Overview." + circular FormMark button
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM
-            setPadding(dp(2), dp(2), dp(2), dp(16))
+            setPadding(dp(2), dp(2), dp(2), dp(14))
         }
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -544,17 +967,12 @@ class HeadUnitActivity : AppCompatActivity() {
             setPadding(0, 0, 0, dp(2))
         }
         val overviewTitle = TextView(this).apply {
-            val sp = android.text.SpannableString("Overview.")
-            sp.setSpan(
-                android.text.style.ForegroundColorSpan(Color.parseColor("#8FA8BE")),
-                sp.length - 1, sp.length,
-                android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-            )
-            text = sp
+            text = FormTheme.editorialHeadline("Overview")
             setTextColor(FormTheme.INK)
-            textSize = 34f
+            textSize = 32f
             letterSpacing = -0.04f
             typeface = FormTheme.fontSemiBold
+            includeFontPadding = false
         }
         titleCol.addView(homeDateText)
         titleCol.addView(overviewTitle)
@@ -562,7 +980,7 @@ class HeadUnitActivity : AppCompatActivity() {
         val markBtn = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
             background = keyBg(FormTheme.PANEL, FormTheme.LINE, radiusDp = 21)
-            setOnClickListener { toggleSettings(true) }
+            setOnClickListener { selectMainTab("sensors") }
             addView(
                 FormMarkView(this@HeadUnitActivity, FormTheme.INK).apply {
                     layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
@@ -572,17 +990,18 @@ class HeadUnitActivity : AppCompatActivity() {
         headerRow.addView(titleCol)
         headerRow.addView(markBtn)
 
-        // 2. Full-bleed photography "Your next session · Today" Hero Card (1:1 with Form Mobile)
+        // 2. Full-bleed photography "Your next session · Today" Hero Card
         heroSessionCard = EditorialHeroCardView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(256))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(248))
             setOnClickListener {
-                recorder?.startRide(pickTodaysWorkout(), selectedCourse())
-                ridePage = 0
+                val workout = pickTodaysWorkout()
+                recorder?.startRide(workout, selectedCourse())
+                ridePage = if (workout != null) 0 else 1
                 showRideScreen()
             }
         }
 
-        // 3. Horizontal action banner card ("Free ride" + crisp white [ Start ] pill, matching Morning HRV check)
+        // 3. Horizontal action banner card ("Free ride" + crisp white [ Start ] pill)
         val freeRideCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -590,7 +1009,7 @@ class HeadUnitActivity : AppCompatActivity() {
             setPadding(dp(14), dp(14), dp(14), dp(14))
             setOnClickListener {
                 recorder?.startRide(null, selectedCourse())
-                ridePage = 0
+                ridePage = 1 // Land directly on the rider's primary Custom Data Screen
                 showRideScreen()
             }
         }
@@ -598,15 +1017,8 @@ class HeadUnitActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
             background = keyBg(Color.parseColor("#182028"), FormTheme.LINE, radiusDp = 20)
             addView(
-                TextView(this@HeadUnitActivity).apply {
-                    text = "▶"
-                    setTextColor(FormTheme.INK)
-                    textSize = 13f
-                    gravity = Gravity.CENTER
-                    layoutParams = FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.MATCH_PARENT
-                    )
+                PlayTriangleView(this@HeadUnitActivity, FormTheme.INK).apply {
+                    layoutParams = FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER)
                 }
             )
         }
@@ -622,15 +1034,16 @@ class HeadUnitActivity : AppCompatActivity() {
                 textSize = 15.5f
                 letterSpacing = -0.01f
                 typeface = FormTheme.fontSemiBold
+                maxLines = 1
             }
         )
         freeRideSubtitleText = TextView(this).apply {
-            text = "GPS · Power · Radar · ClimbPro"
+            text = "GPS · Radar · ClimbPro"
             setTextColor(FormTheme.MUTED)
             textSize = 12f
             typeface = FormTheme.fontRegular
             maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
+            ellipsize = TextUtils.TruncateAt.END
         }
         freeTextCol.addView(freeRideSubtitleText)
 
@@ -647,23 +1060,77 @@ class HeadUnitActivity : AppCompatActivity() {
         freeRideCard.addView(freeTextCol)
         freeRideCard.addView(freeStartPill)
 
-        // 4. "This week" summary card (1:1 with Form Mobile Overview)
+        // 4. Compact GPX Route + Data Profile quick pills
+        val quickChipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        routesChipText = TextView(this).apply {
+            text = "Routes · 0"
+            setTextColor(FormTheme.MUTED)
+            textSize = 12f
+            typeface = FormTheme.fontMedium
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            background = keyBg(FormTheme.PANEL, FormTheme.LINE, radiusDp = 999)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setOnClickListener {
+                val courses = store.loadCourses()
+                if (courses.isNotEmpty()) {
+                    selectedCourseIndex = if (selectedCourseIndex >= courses.lastIndex) -1 else selectedCourseIndex + 1
+                    updateCourseButtonLabel()
+                }
+            }
+        }
+        profileChipText = TextView(this).apply {
+            text = "Screens · ${activeComputerProfile().name}"
+            setTextColor(FormTheme.INK)
+            textSize = 12f
+            typeface = FormTheme.fontMedium
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            background = keyBg(FormTheme.PANEL, FormTheme.LINE, radiusDp = 999)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setOnClickListener {
+                if (computerProfiles.size > 1) {
+                    activeProfileIndex = (activeProfileIndex + 1) % computerProfiles.size
+                    editingPageIndex = 0
+                    rebuildDynamicRidePages()
+                    updateProfileChip()
+                } else {
+                    returnToRideAfterEdit = false
+                    selectMainTab("screens")
+                }
+            }
+            setOnLongClickListener {
+                returnToRideAfterEdit = false
+                selectMainTab("screens")
+                true
+            }
+        }
+        quickChipRow.addView(routesChipText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        quickChipRow.addView(spacer(dp(10)))
+        quickChipRow.addView(profileChipText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        // 5. "This week" summary card (taps to Activities.)
         val weekCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = keyBg(FormTheme.PANEL, FormTheme.LINE, radiusDp = 22)
+            background = keyBg(FormTheme.PANEL, FormTheme.LINE, radiusDp = 20)
             setPadding(dp(18), dp(16), dp(18), dp(18))
-            setOnClickListener { toggleHistory(true) }
+            setOnClickListener { selectMainTab("activities") }
         }
         val weekTop = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(14))
+            setPadding(0, 0, 0, dp(12))
         }
         weekTop.addView(
             TextView(this).apply {
                 text = "This week"
                 setTextColor(FormTheme.INK)
-                textSize = 18f
+                textSize = 17.5f
                 letterSpacing = -0.02f
                 typeface = FormTheme.fontSemiBold
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -691,9 +1158,9 @@ class HeadUnitActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         weekRightText = TextView(this).apply {
-            text = "0 rides"
+            text = "0 sessions"
             setTextColor(FormTheme.MUTED)
-            textSize = 22f
+            textSize = 20f
             letterSpacing = -0.02f
             typeface = FormTheme.fontSemiBold
             fontFeatureSettings = "tnum"
@@ -715,7 +1182,7 @@ class HeadUnitActivity : AppCompatActivity() {
             }
         )
         weekRightLabel = TextView(this).apply {
-            text = "logged"
+            text = "this week"
             setTextColor(FormTheme.MUTED)
             textSize = 12f
             typeface = FormTheme.fontRegular
@@ -741,7 +1208,9 @@ class HeadUnitActivity : AppCompatActivity() {
         scrollContent.addView(heroSessionCard)
         scrollContent.addView(spacer(dp(12)))
         scrollContent.addView(freeRideCard)
-        scrollContent.addView(spacer(dp(12)))
+        scrollContent.addView(spacer(dp(10)))
+        scrollContent.addView(quickChipRow)
+        scrollContent.addView(spacer(dp(10)))
         scrollContent.addView(weekCard)
 
         val homeScroll = ScrollView(this).apply {
@@ -749,87 +1218,31 @@ class HeadUnitActivity : AppCompatActivity() {
             isVerticalScrollBarEnabled = false
             addView(scrollContent)
         }
-
-        // 5. Sleek bottom navigation bar (exact match to form-mobile tab bar)
-        val navDivider = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
-            setBackgroundColor(FormTheme.LINE)
-        }
-        val bottomNav = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, dp(4))
-        }
-        fun makeNavTab(kind: NavIconView.Kind, label: String, active: Boolean, onTap: () -> Unit): Pair<LinearLayout, TextView> {
-            val col = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                setOnClickListener { onTap() }
-            }
-            val iconPill = FrameLayout(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(50), dp(30))
-                if (active) background = keyBg(FormTheme.ELEVATED, FormTheme.LINE, radiusDp = 999)
-                addView(
-                    NavIconView(this@HeadUnitActivity, kind, if (active) FormTheme.INK else FormTheme.MUTED).apply {
-                        layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
-                    }
-                )
-            }
-            val lbl = TextView(this).apply {
-                text = label
-                setTextColor(if (active) FormTheme.INK else FormTheme.MUTED)
-                textSize = 10.5f
-                typeface = if (active) FormTheme.fontSemiBold else FormTheme.fontRegular
-                setPadding(0, dp(4), 0, 0)
-                maxLines = 1
-            }
-            col.addView(iconPill)
-            col.addView(lbl)
-            return Pair(col, lbl)
-        }
-
-        val tabOverview = makeNavTab(NavIconView.Kind.OVERVIEW, "Overview", true) {}
-        val tabActivities = makeNavTab(NavIconView.Kind.ACTIVITIES, "Activities", false) { toggleHistory(true) }
-        val tabRoutes = makeNavTab(NavIconView.Kind.ROUTES, "Routes", false) {
-            val courses = store.loadCourses()
-            if (courses.isNotEmpty()) {
-                selectedCourseIndex = if (selectedCourseIndex >= courses.lastIndex) -1 else selectedCourseIndex + 1
-                updateCourseButtonLabel()
-            }
-        }
-        navRoutesLabel = tabRoutes.second
-        val tabTrainer = makeNavTab(NavIconView.Kind.TRAINER, "Trainer", false) {
-            val saved = store.loadTrainerLink()
-            if (saved != null) openTrainerRemote(saved.first, saved.second, saved.third)
-            else openTrainerRemote("https://app.formendurance.com", "", "")
-        }
-        val tabSensors = makeNavTab(NavIconView.Kind.SENSORS, "Sensors", false) { toggleSettings(true) }
-
-        bottomNav.addView(tabOverview.first)
-        bottomNav.addView(tabActivities.first)
-        bottomNav.addView(tabRoutes.first)
-        bottomNav.addView(tabTrainer.first)
-        bottomNav.addView(tabSensors.first)
-
-        // Keep courseBtn initialized for any legacy references
-        courseBtn = Button(this).apply { visibility = View.GONE }
-
         homeView.addView(homeScroll)
-        homeView.addView(navDivider)
-        homeView.addView(bottomNav)
     }
 
-    private fun buildRideView() {
-        rideView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    // ── Live Ride HUD (Edge-to-Edge OLED, Swipe + Tap + Vol±, Minimal Bar) ───
 
-        val pageHost = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-            setOnClickListener { cycleRidePage(+1) }
+    private fun buildRideView() {
+        rideView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(FormTheme.OLED_BLACK)
         }
 
-        // ── Page 0: Pro Arc Gauge + Workout Player ───────────────────────────
-        page0Workout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        pageHost = SwipeFrameLayout(
+            context = this,
+            onSwipeLeft = { cycleRidePage(+1) },
+            onSwipeRight = { cycleRidePage(-1) },
+            onTap = { if (!quickDrawerOpen) cycleRidePage(+1) }
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+
+        // ── Page 0: Pro Arc Gauge + Structured Workout Player ────────────────
+        page0Workout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(8), dp(14), dp(4))
+        }
         val stepRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -837,15 +1250,18 @@ class HeadUnitActivity : AppCompatActivity() {
         stepLabelText = TextView(this).apply {
             text = "FREE RIDE"
             setTextColor(FormTheme.INK)
-            textSize = 18f
-            typeface = Typeface.DEFAULT_BOLD
+            textSize = 17f
+            letterSpacing = -0.01f
+            typeface = FormTheme.fontSemiBold
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         stepTimerText = TextView(this).apply {
             text = "00:00"
             setTextColor(FormTheme.ACCENT)
             textSize = 24f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            typeface = FormTheme.fontSemiBold
             fontFeatureSettings = "tnum"
         }
         stepRow.addView(stepLabelText)
@@ -853,8 +1269,11 @@ class HeadUnitActivity : AppCompatActivity() {
 
         nextStepText = TextView(this).apply {
             setTextColor(FormTheme.MUTED)
-            textSize = 13f
-            setPadding(0, 0, 0, dp(4))
+            textSize = 12.5f
+            typeface = FormTheme.fontRegular
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(2), 0, dp(4))
         }
         powerArcGauge = PowerArcGaugeView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.5f)
@@ -863,10 +1282,13 @@ class HeadUnitActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(68))
         }
         miniFooterText = TextView(this).apply {
-            text = "0.0 km/h  •  -- bpm  •  -- rpm"
+            text = "0.0 km/h  ·  — bpm  ·  — rpm"
             setTextColor(FormTheme.INK)
-            textSize = 18f
-            typeface = Typeface.DEFAULT_BOLD
+            textSize = 15.5f
+            typeface = FormTheme.fontSemiBold
+            fontFeatureSettings = "tnum"
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.CENTER
             setPadding(0, dp(8), 0, dp(4))
         }
@@ -876,134 +1298,641 @@ class HeadUnitActivity : AppCompatActivity() {
         page0Workout.addView(rideGraphView)
         page0Workout.addView(miniFooterText)
 
-        // ── Page 1: 8-field Pro Metrics Grid ─────────────────────────────────
-        page1Metrics = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val r1 = addMetricRow(page1Metrics, "SPEED KM/H", "3S POWER W"); cellSpeed = r1.first; cellPower = r1.second
-        val r2 = addMetricRow(page1Metrics, "HEART RATE", "CADENCE RPM"); cellHr = r2.first; cellCadence = r2.second
-        val r3 = addMetricRow(page1Metrics, "DISTANCE KM", "MOVING TIME"); cellDistance = r3.first; cellTime = r3.second
-        val r4 = addMetricRow(page1Metrics, "ELEVATION M", "GRADE %"); cellElevation = r4.first; cellGrade = r4.second
-
-        // ── Page 2: Deep Analytics (NP, IF, TSS, W'bal, VAM, W/kg) ───────────
-        page2Analytics = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val a1 = addMetricRow(page2Analytics, "NORM POWER W", "INTENSITY IF"); cellNp = a1.first; cellIf = a1.second
-        val a2 = addMetricRow(page2Analytics, "LIVE TSS", "WORK KJ"); cellTss = a2.first; cellKj = a2.second
-        val a3 = addMetricRow(page2Analytics, "W'BAL TANK %", "CLIMB VAM"); cellWbal = a3.first; cellVam = a3.second
-        val a4 = addMetricRow(page2Analytics, "LIVE W/KG", "AVG POWER W"); cellWkg = a4.first; cellAvgPwr = a4.second
-
-        // ── Page 3: GPS Track & 60s Power Sparkline ──────────────────────────
+        // ── Last Page: GPS Track & 60s Power Sparkline ───────────────────────
         page3Track = TrackMapView(this)
 
-        pageHost.addView(page0Workout)
-        pageHost.addView(page1Metrics)
-        pageHost.addView(page2Analytics)
-        pageHost.addView(page3Track)
         rideView.addView(pageHost)
+        rebuildDynamicRidePages()
 
-        // Page indicator dots
-        pageDotsText = TextView(this).apply {
-            text = "● ○ ○ ○   (Vol± pages • Hold Vol- DJI)"
-            setTextColor(FormTheme.MUTED)
-            textSize = 11f
-            gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, dp(4))
-        }
-        rideView.addView(pageDotsText)
-
-        // Music + LiveTrack + Digital Bike Bell quick strip
-        val mediaRow = LinearLayout(this).apply {
+        // Crisp 14dp pill page indicator row (zero verbose instruction text)
+        pageIndicatorRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, dp(6))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(18))
+            setBackgroundColor(FormTheme.OLED_BLACK)
         }
-        val prevBtn = makeSmallButton("⏮", FormTheme.PAD_BG, FormTheme.MUTED) { companionServer.sendMediaCommand("PREV") }
-        val playBtn = makeSmallButton("⏯", FormTheme.PAD_BG, FormTheme.INK) { companionServer.sendMediaCommand("PLAY_PAUSE") }
-        val nextBtn = makeSmallButton("⏭", FormTheme.PAD_BG, FormTheme.MUTED) { companionServer.sendMediaCommand("NEXT") }
-        val bellBtn = makeSmallButton("BELL", FormTheme.PAD_BG, FormTheme.INK) { recorder?.audioCues?.bikeBell() }
-        liveBtn = makeSmallButton("LIVE ON", FormTheme.PAD_BG, FormTheme.ACCENT) {
-            liveTrackEnabled = !liveTrackEnabled
-            liveBtn.text = if (liveTrackEnabled) "LIVE ON" else "LIVE OFF"
-            liveBtn.setTextColor(if (liveTrackEnabled) FormTheme.ACCENT else FormTheme.MUTED)
-            if (!liveTrackEnabled) companionServer.sendLiveTrackEvent(JSONObject().put("type", "LIVE_END"))
-        }
-        mediaRow.addView(prevBtn, LinearLayout.LayoutParams(0, dp(36), 0.6f))
-        mediaRow.addView(spacer(dp(4)))
-        mediaRow.addView(playBtn, LinearLayout.LayoutParams(0, dp(36), 0.7f))
-        mediaRow.addView(spacer(dp(4)))
-        mediaRow.addView(nextBtn, LinearLayout.LayoutParams(0, dp(36), 0.6f))
-        mediaRow.addView(spacer(dp(4)))
-        mediaRow.addView(bellBtn, LinearLayout.LayoutParams(0, dp(36), 0.9f))
-        mediaRow.addView(spacer(dp(4)))
-        mediaRow.addView(liveBtn, LinearLayout.LayoutParams(0, dp(36), 1.0f))
-        rideView.addView(mediaRow)
+        rideView.addView(pageIndicatorRow)
 
-        // Bottom controls
-        val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        pauseBtn = makeSteelButton("PAUSE", FormTheme.CTA_BG, FormTheme.BLACK, FormTheme.CTA_BG) { recorder?.togglePause() }
-        val lapBtn = makeSteelButton("LAP", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) { recorder?.markManualLap() }
-        val finishBtn = makeSteelButton("SAVE", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
-            if (liveTrackEnabled) companionServer.sendLiveTrackEvent(JSONObject().put("type", "LIVE_END"))
-            recorder?.finishAndSaveRide()
-            showHomeScreen()
+        // Minimal Gloved Bottom Ride Bar (#0E1217, 1dp #29323A top hairline, 52dp keys)
+        val ridePad = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0E1217"))
         }
-        controls.addView(lapBtn, LinearLayout.LayoutParams(0, dp(48), 0.8f))
+        ridePad.addView(
+            View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
+                setBackgroundColor(FormTheme.LINE)
+            }
+        )
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(10))
+        }
+
+        rideLeftBtn = makeRideKey("Lap", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
+            if (currentSnap.isPaused) {
+                if (liveTrackEnabled) companionServer.sendLiveTrackEvent(JSONObject().put("type", "LIVE_END"))
+                recorder?.finishAndSaveRide()
+                showHomeScreen()
+            } else {
+                recorder?.markManualLap()
+            }
+        }
+
+        rideMoreBtnWrap = FrameLayout(this)
+        rideMoreBtn = makeRideKey("More", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
+            setQuickDrawerOpen(!quickDrawerOpen)
+        }
+        rideMoreDot = View(this).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(6), dp(6), Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(8)
+                marginEnd = dp(8)
+            }
+            background = FormTheme.surfaceDrawable(this@HeadUnitActivity, FormTheme.ACCENT, null, 999f, 0f)
+        }
+        rideMoreBtnWrap.addView(
+            rideMoreBtn,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
+        rideMoreBtnWrap.addView(rideMoreDot)
+
+        rideRightBtn = makeRideKey("Pause", FormTheme.WHITE, FormTheme.BLACK, FormTheme.WHITE) {
+            recorder?.togglePause()
+        }
+
+        controls.addView(rideLeftBtn, LinearLayout.LayoutParams(0, dp(52), 0.9f))
         controls.addView(spacer(dp(6)))
-        controls.addView(finishBtn, LinearLayout.LayoutParams(0, dp(48), 0.8f))
+        controls.addView(rideMoreBtnWrap, LinearLayout.LayoutParams(0, dp(52), 0.9f))
         controls.addView(spacer(dp(6)))
-        controls.addView(pauseBtn, LinearLayout.LayoutParams(0, dp(48), 1.3f))
-        rideView.addView(controls)
+        controls.addView(rideRightBtn, LinearLayout.LayoutParams(0, dp(52), 1.3f))
+        ridePad.addView(controls)
+        rideView.addView(ridePad)
+
+        rebuildPageIndicatorPills()
     }
 
-    private fun buildSettingsView() {
-        settingsView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val title = TextView(this).apply {
-            text = "PAIR BLE SENSORS • RADAR • DJI ACTION 4"
-            setTextColor(FormTheme.INK)
-            textSize = 14f
-            letterSpacing = 0.08f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, 0, dp(6))
+    /**
+     * Rebuilds pages 1..N inside [pageHost] from [activeComputerProfile] with razor-sharp
+     * edge-to-edge 1dp #29323A hairlines, Hero numeric/graph slot, and 1–2 col × 2–4 row grid.
+     */
+    private fun rebuildDynamicRidePages() {
+        if (!::pageHost.isInitialized) return
+        pageHost.removeAllViews()
+        dynamicPageViews.clear()
+        dynamicBindings.clear()
+
+        pageHost.addView(
+            page0Workout,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
+
+        val profile = activeComputerProfile()
+        for (rawPage in profile.pages) {
+            val spec = rawPage.normalized()
+            val pageView = buildDynamicPageView(spec)
+            dynamicPageViews += pageView
+            pageHost.addView(
+                pageView,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+            )
         }
-        radarHexText = TextView(this).apply {
-            text = "Radar Inspector: idle"
+
+        pageHost.addView(
+            page3Track,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
+
+        val total = totalRidePages().coerceAtLeast(1)
+        if (ridePage >= total) ridePage = total - 1
+        rebuildPageIndicatorPills()
+        updateRidePageVisibility()
+        if (currentSnap.isRecording) bindDynamicCells(currentSnap)
+    }
+
+    private fun buildDynamicPageView(spec: ComputerPageSpec): LinearLayout {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(FormTheme.OLED_BLACK)
+        }
+
+        // Optional Hero Slot at top (edge-to-edge, 1dp bottom hairline)
+        if (spec.showHero) {
+            val heroSlot = buildDynamicCellView(
+                fieldId = spec.hero,
+                isHero = true,
+                columns = 1,
+                rows = spec.rows
+            )
+            val heroHeight = if (FieldCatalog.isGraphField(spec.hero)) dp(132) else LinearLayout.LayoutParams.WRAP_CONTENT
+            page.addView(
+                heroSlot,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, heroHeight)
+            )
+            page.addView(horizontalHairline())
+        }
+
+        // Dynamic 1–2 cols × 2–4 rows Grid with crisp 1dp hairlines
+        val cols = spec.columns.coerceIn(1, 2)
+        val rows = spec.rows.coerceIn(2, 4)
+        var slotIdx = 0
+        for (r in 0 until rows) {
+            if (r > 0) page.addView(horizontalHairline())
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            }
+            for (c in 0 until cols) {
+                if (c > 0) row.addView(verticalHairline())
+                val fieldId = spec.grid.getOrElse(slotIdx++) { "speed" }
+                val cell = buildDynamicCellView(
+                    fieldId = fieldId,
+                    isHero = false,
+                    columns = cols,
+                    rows = rows
+                )
+                row.addView(cell, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+            }
+            page.addView(row)
+        }
+        return page
+    }
+
+    private fun buildDynamicCellView(
+        fieldId: String,
+        isHero: Boolean,
+        columns: Int,
+        rows: Int
+    ): View {
+        // 1. Live 60s Rolling Graph cell (Power / HR / Elevation)
+        if (fieldId == "powerGraph" || fieldId == "hrGraph" || fieldId == "elevationGraph") {
+            val kind = LiveMetricGraphView.MetricKind.fromFieldId(fieldId)
+            val graph = LiveMetricGraphView(this, kind).apply {
+                setFillBackground(false)
+                setCompactHeader(false)
+            }
+            dynamicBindings += DynamicCellBinding.LiveGraph(fieldId, kind, graph)
+            return FrameLayout(this).apply {
+                setBackgroundColor(FormTheme.OLED_BLACK)
+                addView(
+                    graph,
+                    FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+                )
+            }
+        }
+
+        // 2. Workout Profile Graph cell
+        if (fieldId == "workoutGraph") {
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(FormTheme.OLED_BLACK)
+                setPadding(dp(10), dp(6), dp(10), dp(8))
+            }
+            val titleView = TextView(this).apply {
+                text = "WORKOUT"
+                setTextColor(FormTheme.MUTED)
+                textSize = 9.5f
+                letterSpacing = 0.11f
+                typeface = FormTheme.fontBold
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val graph = WorkoutGraphView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                    topMargin = dp(4)
+                }
+            }
+            box.addView(titleView)
+            box.addView(graph)
+            dynamicBindings += DynamicCellBinding.WorkoutMiniGraph(fieldId, titleView, graph)
+            return box
+        }
+
+        // 3. Numeric Metric cell (Hero or Grid)
+        val fieldSpec = FieldCatalog.byId(fieldId)
+        val labelText = if (!isHero && fieldSpec.unit.isNotEmpty()) {
+            "${fieldSpec.label.uppercase(Locale.US)} · ${fieldSpec.unit.uppercase(Locale.US)}"
+        } else {
+            fieldSpec.label.uppercase(Locale.US)
+        }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(FormTheme.OLED_BLACK)
+            if (isHero) {
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            } else {
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+            }
+        }
+
+        val lbl = TextView(this).apply {
+            text = labelText
             setTextColor(FormTheme.MUTED)
-            textSize = 12f
-            typeface = Typeface.MONOSPACE
-            setPadding(0, 0, 0, dp(8))
+            textSize = if (isHero) 10f else 9.5f
+            letterSpacing = 0.10f
+            typeface = FormTheme.fontBold
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
         }
-        scanListContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-            addView(scanListContainer)
-        }
-        val doneBtn = makeSteelButton("BACK", FormTheme.CTA_BG, FormTheme.BLACK, FormTheme.CTA_BG) { toggleSettings(false) }
 
-        settingsView.addView(title)
-        settingsView.addView(radarHexText)
-        settingsView.addView(scroll)
-        settingsView.addView(spacer(dp(8)))
-        settingsView.addView(doneBtn)
+        val targetSp = when {
+            isHero -> 70
+            columns == 1 && rows <= 2 -> 62
+            columns == 1 && rows == 3 -> 52
+            columns == 1 -> 44
+            rows <= 2 -> 46
+            rows == 3 -> 38
+            else -> 32
+        }
+
+        if (isHero && fieldSpec.unit.isNotEmpty()) {
+            val valRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM
+                setPadding(0, dp(2), 0, 0)
+            }
+            val valView = TextView(this).apply {
+                text = "—"
+                setTextColor(FormTheme.DIM)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp.toFloat())
+                letterSpacing = -0.04f
+                typeface = FormTheme.fontSemiBold
+                fontFeatureSettings = "tnum"
+                includeFontPadding = false
+                maxLines = 1
+            }
+            val unitView = TextView(this).apply {
+                text = fieldSpec.unit
+                setTextColor(FormTheme.MUTED)
+                textSize = 18f
+                typeface = FormTheme.fontMedium
+                includeFontPadding = false
+                setPadding(dp(5), 0, 0, dp(8))
+                visibility = View.GONE
+            }
+            valRow.addView(valView)
+            valRow.addView(unitView)
+            box.addView(lbl)
+            box.addView(valRow)
+            dynamicBindings += DynamicCellBinding.Metric(fieldId, lbl, valView, unitView)
+        } else {
+            val valView = TextView(this).apply {
+                text = "—"
+                setTextColor(FormTheme.DIM)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp.toFloat())
+                letterSpacing = if (isHero) -0.04f else -0.03f
+                typeface = FormTheme.fontSemiBold
+                fontFeatureSettings = "tnum"
+                includeFontPadding = false
+                maxLines = 1
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp((targetSp * 1.28f).toInt())
+                ).apply { topMargin = dp(4) }
+            }
+            TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
+                valView,
+                if (isHero) 32 else 18,
+                targetSp,
+                2,
+                TypedValue.COMPLEX_UNIT_SP
+            )
+            box.addView(lbl)
+            box.addView(valView)
+            dynamicBindings += DynamicCellBinding.Metric(fieldId, lbl, valView, null)
+        }
+        return box
     }
+
+    private fun horizontalHairline(): View = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
+        setBackgroundColor(FormTheme.LINE)
+    }
+
+    private fun verticalHairline(): View = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(dp(1), LinearLayout.LayoutParams.MATCH_PARENT)
+        setBackgroundColor(FormTheme.LINE)
+    }
+
+    private fun rebuildPageIndicatorPills() {
+        if (!::pageIndicatorRow.isInitialized) return
+        pageIndicatorRow.removeAllViews()
+        val total = totalRidePages().coerceAtLeast(1)
+        for (i in 0 until total) {
+            val active = i == ridePage
+            val pill = View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    if (active) dp(18) else dp(4),
+                    dp(4)
+                ).apply {
+                    if (i > 0) marginStart = dp(6)
+                }
+                background = FormTheme.surfaceDrawable(
+                    this@HeadUnitActivity,
+                    if (active) FormTheme.INK else FormTheme.DOT_OFF,
+                    null,
+                    2f,
+                    0f
+                )
+            }
+            pageIndicatorRow.addView(pill)
+        }
+    }
+
+    // ── Collapsible Quick Drawer Sheet (Bell, Edit Fields, Live, Light, DJI, Music) ──
+
+    private fun buildQuickDrawerOverlay() {
+        quickDrawerScrim = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#A6000000"))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { setQuickDrawerOpen(false) }
+        }
+
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(FormTheme.PANEL)
+                val r = dp(24).toFloat()
+                cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+                setStroke(dp(1), FormTheme.LINE)
+            }
+            setPadding(dp(16), dp(10), dp(16), dp(18))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { resetDrawerAutoDismiss() }
+        }
+
+        // Top drag pill
+        val handle = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(12)
+            }
+            background = FormTheme.surfaceDrawable(this@HeadUnitActivity, FormTheme.LINE, null, 999f, 0f)
+        }
+        sheet.addView(handle)
+
+        // Header
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(12))
+        }
+        headerRow.addView(
+            TextView(this).apply {
+                text = "QUICK ACTIONS"
+                setTextColor(FormTheme.MUTED)
+                textSize = 10f
+                letterSpacing = 0.12f
+                typeface = FormTheme.fontBold
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        headerRow.addView(
+            TextView(this).apply {
+                text = "Close"
+                setTextColor(FormTheme.INK)
+                textSize = 12f
+                typeface = FormTheme.fontSemiBold
+                background = keyBg(FormTheme.BTN_BG, FormTheme.LINE, radiusDp = 999)
+                setPadding(dp(12), dp(5), dp(12), dp(5))
+                setOnClickListener { setQuickDrawerOpen(false) }
+            }
+        )
+        sheet.addView(headerRow)
+
+        // Row 1: Bike Bell | Edit Fields
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        drawerBellBtn = makeDrawerTile("Bike Bell", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
+            recorder?.audioCues?.bikeBell()
+            drawerBellBtn.text = "Bell Rung"
+            drawerBellBtn.setTextColor(FormTheme.ACCENT)
+            resetDrawerAutoDismiss()
+            uiHandler.postDelayed({
+                if (::drawerBellBtn.isInitialized) {
+                    drawerBellBtn.text = "Bike Bell"
+                    drawerBellBtn.setTextColor(FormTheme.INK)
+                }
+            }, 900L)
+        }
+        drawerFieldsBtn = makeDrawerTile("Edit Fields", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
+            setQuickDrawerOpen(false)
+            val pages = activeComputerProfile().pages
+            editingPageIndex = (ridePage - 1).coerceIn(0, pages.lastIndex.coerceAtLeast(0))
+            returnToRideAfterEdit = true
+            selectMainTab("screens")
+        }
+        row1.addView(drawerBellBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
+        row1.addView(spacer(dp(8)))
+        row1.addView(drawerFieldsBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
+        sheet.addView(row1)
+        sheet.addView(spacer(dp(8)))
+
+        // Row 2: Live Track | Light · DAY | DJI Cam
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        drawerLiveBtn = makeDrawerTile("Live ON", FormTheme.SUCCESS_BG, FormTheme.SUCCESS_TEXT, FormTheme.SUCCESS_BORDER) {
+            liveTrackEnabled = !liveTrackEnabled
+            if (!liveTrackEnabled) companionServer.sendLiveTrackEvent(JSONObject().put("type", "LIVE_END"))
+            updateDrawerState()
+            resetDrawerAutoDismiss()
+        }
+        drawerLightBtn = makeDrawerTile("Light · DAY", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
+            recorder?.bleSensors?.cycleRadarLightMode()
+            recorder?.audioCues?.intervalCountdown()
+            updateDrawerState()
+            resetDrawerAutoDismiss()
+        }
+        drawerDjiBtn = makeDrawerTile("DJI Cam", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
+            setQuickDrawerOpen(false)
+            toggleDjiSheet(true)
+        }
+        row2.addView(drawerLiveBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
+        row2.addView(spacer(dp(8)))
+        row2.addView(drawerLightBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
+        row2.addView(spacer(dp(8)))
+        row2.addView(drawerDjiBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
+        sheet.addView(row2)
+        sheet.addView(spacer(dp(8)))
+
+        // Row 3: Monochrome Music Transport Strip (zero system emojis)
+        val musicBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = keyBg(FormTheme.BTN_BG, FormTheme.LINE, radiusDp = 12)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48))
+        }
+        fun musicBtn(label: String, fg: Int, weight: Float, cmd: String): TextView = TextView(this).apply {
+            text = label
+            setTextColor(fg)
+            textSize = 11.5f
+            letterSpacing = 0.08f
+            typeface = FormTheme.fontBold
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight)
+            setOnClickListener {
+                companionServer.sendMediaCommand(cmd)
+                resetDrawerAutoDismiss()
+            }
+        }
+        musicBar.addView(musicBtn("PREV", FormTheme.MUTED, 1f, "PREV"))
+        musicBar.addView(verticalHairline())
+        musicBar.addView(musicBtn("PLAY / PAUSE", FormTheme.INK, 1.4f, "PLAY_PAUSE"))
+        musicBar.addView(verticalHairline())
+        musicBar.addView(musicBtn("NEXT", FormTheme.MUTED, 1f, "NEXT"))
+        sheet.addView(musicBar)
+
+        // Row 4: Discard Ride (only visible when Paused, 2-tap gloved confirmation)
+        drawerDiscardBtn = makeSteelButton(
+            "Discard ride",
+            FormTheme.DANGER_BG,
+            FormTheme.DANGER_TEXT,
+            FormTheme.DANGER_BORDER,
+            radiusDp = 12
+        ) {
+            if (!armedDiscardRide) {
+                armedDiscardRide = true
+                drawerDiscardBtn.text = "Tap again to discard"
+                resetDrawerAutoDismiss()
+            } else {
+                armedDiscardRide = false
+                setQuickDrawerOpen(false)
+                if (liveTrackEnabled) companionServer.sendLiveTrackEvent(JSONObject().put("type", "LIVE_END"))
+                recorder?.discardRide()
+                showHomeScreen()
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46)).apply {
+                topMargin = dp(10)
+            }
+            visibility = View.GONE
+        }
+        sheet.addView(drawerDiscardBtn)
+
+        quickDrawerScrim.addView(
+            sheet,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+        )
+    }
+
+    private fun setQuickDrawerOpen(open: Boolean) {
+        quickDrawerOpen = open
+        armedDiscardRide = false
+        uiHandler.removeCallbacks(autoDismissDrawerRunnable)
+        if (!::quickDrawerScrim.isInitialized) return
+        if (open) {
+            drawerDiscardBtn.text = "Discard ride"
+            updateDrawerState()
+            quickDrawerScrim.visibility = View.VISIBLE
+            resetDrawerAutoDismiss()
+        } else {
+            quickDrawerScrim.visibility = View.GONE
+        }
+    }
+
+    private fun resetDrawerAutoDismiss() {
+        uiHandler.removeCallbacks(autoDismissDrawerRunnable)
+        if (quickDrawerOpen) uiHandler.postDelayed(autoDismissDrawerRunnable, 8_000L)
+    }
+
+    private fun updateDrawerState() {
+        if (!::drawerLiveBtn.isInitialized) return
+        val s = currentSnap
+        if (liveTrackEnabled) {
+            drawerLiveBtn.text = "Live ON"
+            drawerLiveBtn.setTextColor(FormTheme.SUCCESS_TEXT)
+            drawerLiveBtn.background = keyBg(FormTheme.SUCCESS_BG, FormTheme.SUCCESS_BORDER, radiusDp = 12)
+        } else {
+            drawerLiveBtn.text = "Live OFF"
+            drawerLiveBtn.setTextColor(FormTheme.MUTED)
+            drawerLiveBtn.background = keyBg(FormTheme.BTN_BG, FormTheme.BTN_BORDER, radiusDp = 12)
+        }
+
+        val lightMode = recorder?.bleSensors?.radarLightMode ?: RadarLightMode.DAY_FLASH
+        drawerLightBtn.text = "Light · ${lightMode.label}"
+
+        val dji = s.djiState
+        when {
+            dji.recording -> {
+                drawerDjiBtn.text = "REC ${formatSec(dji.recordingSec)}"
+                drawerDjiBtn.setTextColor(FormTheme.WHITE)
+                drawerDjiBtn.background = keyBg(FormTheme.ALERT_RED, FormTheme.ALERT_RED, radiusDp = 12)
+            }
+            dji.connected -> {
+                val batt = dji.batteryPercent?.let { " $it%" } ?: ""
+                drawerDjiBtn.text = "DJI$batt"
+                drawerDjiBtn.setTextColor(FormTheme.SUCCESS_TEXT)
+                drawerDjiBtn.background = keyBg(FormTheme.SUCCESS_BG, FormTheme.SUCCESS_BORDER, radiusDp = 12)
+            }
+            else -> {
+                drawerDjiBtn.text = "DJI Cam"
+                drawerDjiBtn.setTextColor(FormTheme.INK)
+                drawerDjiBtn.background = keyBg(FormTheme.BTN_BG, FormTheme.BTN_BORDER, radiusDp = 12)
+            }
+        }
+
+        drawerDiscardBtn.visibility = if (s.isPaused) View.VISIBLE else View.GONE
+
+        // Update subtle indicator dot on More button
+        if (::rideMoreDot.isInitialized) {
+            when {
+                dji.recording -> {
+                    rideMoreDot.visibility = View.VISIBLE
+                    rideMoreDot.background = FormTheme.surfaceDrawable(this, FormTheme.ALERT_RED, null, 999f, 0f)
+                }
+                liveTrackEnabled -> {
+                    rideMoreDot.visibility = View.VISIBLE
+                    rideMoreDot.background = FormTheme.surfaceDrawable(this, FormTheme.ACCENT, null, 999f, 0f)
+                }
+                else -> {
+                    rideMoreDot.visibility = View.GONE
+                }
+            }
+        }
+    }
+
+    // ── DJI Sheet & Trainer Remote ────────────────────────────────────────────
 
     private fun buildDjiSheetView() {
         djiSheetView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(FormTheme.HOME_GROUND)
-            setPadding(dp(8), dp(10), dp(8), dp(8))
+            setPadding(0, dp(10), 0, dp(10))
+            isClickable = true
+            isFocusable = true
         }
         val kicker = TextView(this).apply {
             text = "DJI OSMO ACTION 4 · BLE REMOTE"
             setTextColor(FormTheme.MUTED)
-            textSize = 11f
-            letterSpacing = 0.14f
-            typeface = Typeface.DEFAULT_BOLD
+            textSize = 10f
+            letterSpacing = 0.12f
+            typeface = FormTheme.fontBold
         }
         djiSheetStatus = TextView(this).apply {
-            text = "VIDEO · 88% BATTERY"
+            text = "VIDEO · BLE"
             setTextColor(FormTheme.INK)
-            textSize = 22f
-            typeface = Typeface.DEFAULT_BOLD
+            textSize = 24f
+            letterSpacing = -0.03f
+            typeface = FormTheme.fontSemiBold
+            fontFeatureSettings = "tnum"
             setPadding(0, dp(4), 0, dp(14))
         }
-        djiRecBigBtn = makeSteelButton("● START RECORDING", FormTheme.WHITE, FormTheme.BLACK, FormTheme.WHITE, radiusDp = 28) {
+        djiRecBigBtn = makeSteelButton("Start recording", FormTheme.WHITE, FormTheme.BLACK, FormTheme.WHITE, radiusDp = 28) {
             recorder?.toggleDjiRecording()
             toggleDjiSheet(false)
         }
@@ -1011,26 +1940,26 @@ class HeadUnitActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(170))
             visibility = View.GONE
         }
-        djiPreviewBtn = makeSteelButton("LIVE VIEWFINDER (WI-FI)", FormTheme.BTN_BG, FormTheme.ACCENT, FormTheme.ACCENT) {
+        djiPreviewBtn = makeSteelButton("Live viewfinder (Wi-Fi)", FormTheme.BTN_BG, FormTheme.ACCENT, FormTheme.ACCENT) {
             if (djiPreview.active) {
                 djiPreview.stopPreview()
                 recorder?.djiRemote?.setWifiEnabled(false)
                 djiPreviewSurface.visibility = View.GONE
-                djiPreviewBtn.text = "LIVE VIEWFINDER (WI-FI)"
+                djiPreviewBtn.text = "Live viewfinder (Wi-Fi)"
             } else {
                 djiPreviewSurface.visibility = View.VISIBLE
-                djiPreviewBtn.text = "CLOSE VIEWFINDER"
+                djiPreviewBtn.text = "Close viewfinder"
                 recorder?.djiRemote?.setWifiEnabled(true)
                 djiPreview.startPreview(djiPreviewSurface.holder)
             }
         }
 
         val modeRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val videoBtn = makeSteelButton("VIDEO", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
+        val videoBtn = makeSteelButton("Video", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
             recorder?.djiRemote?.setMode(com.formendurance.headunit.sensors.DjiActionRemote.DjiMode.VIDEO)
             recorder?.audioCues?.intervalCountdown()
         }
-        val slowMoBtn = makeSteelButton("SLOW-MO", FormTheme.BTN_BG, FormTheme.ACCENT, FormTheme.ACCENT) {
+        val slowMoBtn = makeSteelButton("Slow-Mo", FormTheme.BTN_BG, FormTheme.ACCENT, FormTheme.ACCENT) {
             recorder?.djiRemote?.setMode(com.formendurance.headunit.sensors.DjiActionRemote.DjiMode.SLOW_MO)
             recorder?.audioCues?.intervalCountdown()
         }
@@ -1039,11 +1968,11 @@ class HeadUnitActivity : AppCompatActivity() {
         modeRow1.addView(slowMoBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
 
         val modeRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val photoBtn = makeSteelButton("PHOTO", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
+        val photoBtn = makeSteelButton("Photo", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
             recorder?.djiRemote?.setMode(com.formendurance.headunit.sensors.DjiActionRemote.DjiMode.PHOTO)
             recorder?.audioCues?.intervalCountdown()
         }
-        val hyperBtn = makeSteelButton("HYPERLAPSE", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
+        val hyperBtn = makeSteelButton("Hyperlapse", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
             recorder?.djiRemote?.setMode(com.formendurance.headunit.sensors.DjiActionRemote.DjiMode.HYPERLAPSE)
             recorder?.audioCues?.intervalCountdown()
         }
@@ -1052,10 +1981,10 @@ class HeadUnitActivity : AppCompatActivity() {
         modeRow2.addView(hyperBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
 
         val powerRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val qsBtn = makeSteelButton("QUICKSWITCH", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
+        val qsBtn = makeSteelButton("QuickSwitch", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
             recorder?.djiRemote?.quickSwitch()
         }
-        val sleepBtn = makeSteelButton("SLEEP CAM", FormTheme.BTN_BG, FormTheme.MUTED, FormTheme.BTN_BORDER) {
+        val sleepBtn = makeSteelButton("Sleep Cam", FormTheme.BTN_BG, FormTheme.MUTED, FormTheme.BTN_BORDER) {
             recorder?.djiRemote?.sleepCamera()
             toggleDjiSheet(false)
         }
@@ -1063,7 +1992,7 @@ class HeadUnitActivity : AppCompatActivity() {
         powerRow.addView(spacer(dp(8)))
         powerRow.addView(sleepBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
 
-        val closeBtn = makeSteelButton("BACK TO RIDE", FormTheme.BTN_BG, FormTheme.MUTED, FormTheme.BTN_BORDER) {
+        val closeBtn = makeSteelButton("Done", FormTheme.PANEL, FormTheme.INK, FormTheme.LINE) {
             toggleDjiSheet(false)
         }
 
@@ -1085,312 +2014,75 @@ class HeadUnitActivity : AppCompatActivity() {
     }
 
     private fun toggleDjiSheet(show: Boolean) {
+        showingDjiSheet = show
         if (!show && djiPreview.active) {
             djiPreview.stopPreview()
             recorder?.djiRemote?.setWifiEnabled(false)
             djiPreviewSurface.visibility = View.GONE
-            djiPreviewBtn.text = "LIVE VIEWFINDER (WI-FI)"
+            djiPreviewBtn.text = "Live viewfinder (Wi-Fi)"
         }
-        val dji = currentSnap.djiState
-        val batt = dji.batteryPercent?.let { "$it% BATTERY" } ?: "BLE"
-        djiSheetStatus.text = "${dji.mode} · $batt"
-        djiRecBigBtn.text = if (dji.recording) "■ STOP RECORDING (${formatSec(dji.recordingSec)})" else "● START RECORDING"
-        djiSheetView.visibility = if (show) View.VISIBLE else View.GONE
-    }
-
-    private fun buildHistoryView() {
-        historyView = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(FormTheme.HOME_GROUND)
-            setPadding(0, dp(4), 0, dp(8))
-        }
-        historyHeaderEyebrow = TextView(this).apply {
-            text = "‹  MENU"
-            setTextColor(FormTheme.MUTED)
-            textSize = 11f
-            letterSpacing = 0.11f
-            typeface = FormTheme.fontBold
-            setPadding(0, dp(8), dp(16), dp(8))
-            setOnClickListener {
-                if (showingRideDetail) showRideList() else toggleHistory(false)
-            }
-        }
-        historyHeaderTitle = TextView(this).apply {
-            text = "Recent rides"
-            setTextColor(FormTheme.INK)
-            textSize = 28f
-            letterSpacing = -0.04f
-            typeface = FormTheme.fontSemiBold
-            setPadding(0, dp(2), 0, dp(16))
-        }
-        historyListContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        historyDetailContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-        }
-        val bodyStack = FrameLayout(this).apply {
-            addView(historyListContainer)
-            addView(historyDetailContainer)
-        }
-        val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-            addView(bodyStack)
-        }
-        historyBackBtn = makeSteelButton("Back", FormTheme.PANEL, FormTheme.INK, FormTheme.LINE, radiusDp = 999) {
-            if (showingRideDetail) {
-                showRideList()
+        if (show) {
+            val dji = currentSnap.djiState
+            val batt = dji.batteryPercent?.let { "$it% BATTERY" } ?: "BLE"
+            djiSheetStatus.text = "${dji.mode} · $batt"
+            djiRecBigBtn.text = if (dji.recording) "Stop recording (${formatSec(dji.recordingSec)})" else "Start recording"
+            setScreenGround(FormTheme.GROUND)
+            topBar.setPadding(dp(16), 0, dp(16), 0)
+            contentHost.setPadding(dp(16), 0, dp(16), 0)
+            rideZoneBar.visibility = View.GONE
+            bottomNavBar.visibility = View.GONE
+            homeView.visibility = View.GONE
+            rideView.visibility = View.GONE
+            activitiesView.visibility = View.GONE
+            screensView.visibility = View.GONE
+            sensorsView.visibility = View.GONE
+            trainerView.visibility = View.GONE
+            djiSheetView.visibility = View.VISIBLE
+        } else {
+            djiSheetView.visibility = View.GONE
+            if (currentSnap.isRecording) {
+                showRideScreen()
             } else {
-                toggleHistory(false)
+                selectMainTab(currentMainTab)
             }
-        }
-        historyView.addView(historyHeaderEyebrow)
-        historyView.addView(historyHeaderTitle)
-        historyView.addView(scroll)
-        historyView.addView(spacer(dp(10)))
-        historyView.addView(historyBackBtn)
-    }
-
-    private fun showRideList() {
-        showingRideDetail = false
-        historyHeaderEyebrow.text = "‹  MENU"
-        historyHeaderTitle.text = "Recent rides"
-        historyListContainer.visibility = View.VISIBLE
-        historyDetailContainer.visibility = View.GONE
-        historyBackBtn.text = "Back"
-    }
-
-    private fun showRideDetail(e: JSONObject, isPending: Boolean) {
-        showingRideDetail = true
-        val id = e.optString("id")
-        val name = e.optString("name", "Ride")
-        val fullDate = SimpleDateFormat("EEE, dd MMM · HH:mm", Locale.US).format(Date(e.optLong("startedAtMs", 0L)))
-        val distKm = e.optDouble("distanceKm", 0.0)
-        val movingSec = e.optInt("movingSec", 0)
-        val ascentM = e.optInt("ascentM", 0)
-        val avgKmh = if (movingSec > 0) distKm / (movingSec / 3600.0) else 0.0
-        val np = if (e.has("np") && e.optInt("np", 0) > 0) "${e.optInt("np")} W" else "—"
-        val tss = if (e.has("tss") && e.optInt("tss", 0) > 0) "${e.optInt("tss")}" else "—"
-        val avgHr = if (e.has("avgHr") && e.optInt("avgHr", 0) > 0) "${e.optInt("avgHr")} bpm" else "—"
-        val intensity = if (e.has("intensity") && e.optDouble("intensity", 0.0) > 0.0) {
-            String.format(Locale.US, "%.0f%%", e.optDouble("intensity", 0.0))
-        } else "—"
-
-        historyHeaderEyebrow.text = "‹  ALL RIDES"
-        historyHeaderTitle.text = name
-        historyListContainer.visibility = View.GONE
-        historyDetailContainer.visibility = View.VISIBLE
-        historyDetailContainer.removeAllViews()
-        historyBackBtn.text = "All rides"
-
-        // Date + sync pill row
-        val metaRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(16))
-        }
-        metaRow.addView(
-            TextView(this).apply {
-                text = fullDate
-                setTextColor(FormTheme.MUTED)
-                textSize = 13f
-                typeface = FormTheme.fontRegular
-                fontFeatureSettings = "tnum"
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-        )
-        metaRow.addView(
-            TextView(this).apply {
-                text = if (isPending) "PENDING SYNC" else "SYNCED"
-                setTextColor(if (isPending) FormTheme.MUTED else FormTheme.SUCCESS_TEXT)
-                textSize = 9.5f
-                letterSpacing = 0.11f
-                typeface = FormTheme.fontBold
-                background = keyBg(
-                    if (isPending) FormTheme.BTN_BG else FormTheme.SUCCESS_BG,
-                    if (isPending) FormTheme.LINE else FormTheme.SUCCESS_BORDER,
-                    radiusDp = 999
-                )
-                setPadding(dp(10), dp(4), dp(10), dp(4))
-            }
-        )
-        historyDetailContainer.addView(metaRow)
-
-        fun statCell(label: String, value: String): LinearLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = keyBg(FormTheme.PANEL, FormTheme.LINE, radiusDp = 16)
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            addView(
-                TextView(this@HeadUnitActivity).apply {
-                    text = label
-                    setTextColor(FormTheme.MUTED)
-                    textSize = 10f
-                    letterSpacing = 0.11f
-                    typeface = FormTheme.fontBold
-                }
-            )
-            addView(
-                TextView(this@HeadUnitActivity).apply {
-                    text = value
-                    setTextColor(FormTheme.INK)
-                    textSize = 24f
-                    letterSpacing = -0.03f
-                    typeface = FormTheme.fontSemiBold
-                    fontFeatureSettings = "tnum"
-                    setPadding(0, dp(6), 0, 0)
-                }
-            )
-        }
-
-        fun statRow(l1: String, v1: String, l2: String, v2: String): LinearLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(statCell(l1, v1), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            addView(spacer(dp(10)))
-            addView(statCell(l2, v2), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        }
-
-        historyDetailContainer.addView(
-            statRow("DISTANCE", String.format(Locale.US, "%.2f km", distKm), "MOVING TIME", formatSec(movingSec))
-        )
-        historyDetailContainer.addView(spacer(dp(10)))
-        historyDetailContainer.addView(
-            statRow("AVG SPEED", String.format(Locale.US, "%.1f km/h", avgKmh), "ELEVATION", "+${ascentM} m")
-        )
-        historyDetailContainer.addView(spacer(dp(10)))
-        historyDetailContainer.addView(
-            statRow("NORM POWER", np, "LOAD / TSS", tss)
-        )
-        historyDetailContainer.addView(spacer(dp(10)))
-        historyDetailContainer.addView(
-            statRow("AVG HR", avgHr, "INTENSITY", intensity)
-        )
-        historyDetailContainer.addView(spacer(dp(20)))
-        historyDetailContainer.addView(
-            makeSteelButton("Delete ride", FormTheme.DANGER_BG, FormTheme.DANGER_TEXT, FormTheme.DANGER_BORDER, radiusDp = 14) {
-                store.deleteRideHistory(id)
-                refreshHomeWorkout()
-                toggleHistory(true)
-            }
-        )
-    }
-
-    private fun toggleHistory(show: Boolean) {
-        historyView.visibility = if (show) View.VISIBLE else View.GONE
-        homeView.visibility = if (!show && !currentSnap.isRecording) View.VISIBLE else View.GONE
-        if (!show) return
-
-        showRideList()
-        historyListContainer.removeAllViews()
-        val entries = store.loadRideHistory()
-        val pendingIds = store.listPendingFits().map { it.nameWithoutExtension }.toSet()
-        if (entries.isEmpty()) {
-            historyListContainer.addView(
-                TextView(this).apply {
-                    text = "No rides recorded yet."
-                    setTextColor(FormTheme.MUTED)
-                    textSize = 14f
-                    typeface = FormTheme.fontRegular
-                    setPadding(0, dp(12), 0, dp(12))
-                }
-            )
-            return
-        }
-        val dateFmt = SimpleDateFormat("dd MMM · HH:mm", Locale.US)
-        for (e in entries) {
-            val id = e.optString("id")
-            val name = e.optString("name", "Ride")
-            val whenStr = dateFmt.format(Date(e.optLong("startedAtMs", 0L)))
-            val dist = String.format(Locale.US, "%.1f km", e.optDouble("distanceKm", 0.0))
-            val time = formatSec(e.optInt("movingSec", 0))
-            val asc = "+${e.optInt("ascentM", 0)}m"
-            val npStr = if (e.has("np") && e.optInt("np", 0) > 0) " · NP ${e.optInt("np")}W" else ""
-            val tssStr = if (e.has("tss") && e.optInt("tss", 0) > 0) " · TSS ${e.optInt("tss")}" else ""
-            val isPending = id in pendingIds
-
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = keyBg(FormTheme.PANEL, FormTheme.LINE, radiusDp = 20)
-                setPadding(dp(18), dp(16), dp(16), dp(16))
-                isClickable = true
-                isFocusable = true
-                setOnClickListener { showRideDetail(e, isPending) }
-            }
-            val textCol = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            textCol.addView(
-                TextView(this).apply {
-                    text = "$name · $whenStr"
-                    setTextColor(FormTheme.INK)
-                    textSize = 15.5f
-                    letterSpacing = -0.01f
-                    typeface = FormTheme.fontSemiBold
-                    fontFeatureSettings = "tnum"
-                }
-            )
-            textCol.addView(
-                TextView(this).apply {
-                    text = "$dist · $time · $asc$npStr$tssStr"
-                    setTextColor(FormTheme.MUTED)
-                    textSize = 13f
-                    typeface = FormTheme.fontRegular
-                    fontFeatureSettings = "tnum"
-                    setPadding(0, dp(4), 0, dp(6))
-                }
-            )
-            textCol.addView(
-                TextView(this).apply {
-                    text = if (isPending) "PENDING BLE SYNC" else "SYNCED TO FORM"
-                    setTextColor(if (isPending) FormTheme.MUTED else FormTheme.ACCENT)
-                    textSize = 9.5f
-                    letterSpacing = 0.11f
-                    typeface = FormTheme.fontBold
-                }
-            )
-            val chevron = TextView(this).apply {
-                text = "›"
-                setTextColor(FormTheme.MUTED)
-                textSize = 22f
-                typeface = FormTheme.fontRegular
-                setPadding(dp(10), 0, 0, 0)
-            }
-            card.addView(textCol)
-            card.addView(chevron)
-            historyListContainer.addView(card)
-            historyListContainer.addView(spacer(dp(10)))
         }
     }
 
     private fun buildTrainerRemoteView() {
-        trainerView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        trainerView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(10))
+        }
 
         trainerStatusText = TextView(this).apply {
-            text = "TRAINER REMOTE • SCAN QR ON FORM MOBILE"
+            text = "TRAINER REMOTE · SCAN QR ON FORM MOBILE"
             setTextColor(FormTheme.MUTED)
-            textSize = 11f
-            letterSpacing = 0.14f
-            typeface = Typeface.DEFAULT_BOLD
+            textSize = 10.5f
+            letterSpacing = 0.12f
+            typeface = FormTheme.fontBold
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             setPadding(0, 0, 0, dp(6))
         }
         trainerGauge = PowerArcGaugeView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.3f)
         }
         trainerMetricsText = TextView(this).apply {
-            text = "-- bpm  •  -- rpm  •  0.0 km/h  •  0.0%"
+            text = "— bpm  ·  — rpm  ·  0.0 km/h  ·  0.0%"
             setTextColor(FormTheme.INK)
-            textSize = 16f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            textSize = 15.5f
+            typeface = FormTheme.fontSemiBold
+            fontFeatureSettings = "tnum"
             gravity = Gravity.CENTER
             setPadding(0, dp(6), 0, dp(10))
         }
 
         val ergRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val easierBtn = makeSteelButton("− EASIER", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
+        val easierBtn = makeRideKey("− Easier", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
             trainerRemote.easier()
             recorder?.audioCues?.intervalCountdown()
         }
-        val harderBtn = makeSteelButton("+ HARDER", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
+        val harderBtn = makeRideKey("+ Harder", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
             trainerRemote.harder()
             recorder?.audioCues?.intervalCountdown()
         }
@@ -1402,27 +2094,27 @@ class HeadUnitActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(6), 0, dp(6))
         }
-        val simBtn = makeSteelButton("SIM", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) { trainerRemote.setControlMode("simulation") }
-        val ergBtn = makeSteelButton("ERG", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) { trainerRemote.setControlMode("power") }
-        val offBtn = makeSteelButton("OFF", FormTheme.BTN_BG, FormTheme.MUTED, FormTheme.BTN_BORDER) { trainerRemote.setControlMode("off") }
-        modeRow.addView(simBtn, LinearLayout.LayoutParams(0, dp(38), 1f))
+        val simBtn = makeRideKey("SIM", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) { trainerRemote.setControlMode("simulation") }
+        val ergBtn = makeRideKey("ERG", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) { trainerRemote.setControlMode("power") }
+        val offBtn = makeRideKey("OFF", FormTheme.BTN_BG, FormTheme.MUTED, FormTheme.BTN_BORDER) { trainerRemote.setControlMode("off") }
+        modeRow.addView(simBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
         modeRow.addView(spacer(dp(6)))
-        modeRow.addView(ergBtn, LinearLayout.LayoutParams(0, dp(38), 1f))
+        modeRow.addView(ergBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
         modeRow.addView(spacer(dp(6)))
-        modeRow.addView(offBtn, LinearLayout.LayoutParams(0, dp(38), 1f))
+        modeRow.addView(offBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
 
         val ctrlRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        trainerPauseBtn = makeSteelButton("PAUSE", FormTheme.CTA_BG, FormTheme.BLACK, FormTheme.CTA_BG) { trainerRemote.pause() }
-        val lapBtn = makeSteelButton("LAP", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) { trainerRemote.lap(); recorder?.audioCues?.lapMarked() }
-        val saveBtn = makeSteelButton("SAVE", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) { trainerRemote.save() }
-        val exitBtn = makeSteelButton("EXIT", FormTheme.BTN_BG, FormTheme.MUTED, FormTheme.BTN_BORDER) { closeTrainerRemote() }
-        ctrlRow.addView(trainerPauseBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
+        trainerPauseBtn = makeRideKey("Pause", FormTheme.WHITE, FormTheme.BLACK, FormTheme.WHITE) { trainerRemote.pause() }
+        val lapBtn = makeRideKey("Lap", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) { trainerRemote.lap(); recorder?.audioCues?.lapMarked() }
+        val saveBtn = makeRideKey("Save", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) { trainerRemote.save() }
+        val exitBtn = makeRideKey("Exit", FormTheme.BTN_BG, FormTheme.MUTED, FormTheme.BTN_BORDER) { closeTrainerRemote() }
+        ctrlRow.addView(trainerPauseBtn, LinearLayout.LayoutParams(0, dp(50), 1.15f))
         ctrlRow.addView(spacer(dp(6)))
-        ctrlRow.addView(lapBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
+        ctrlRow.addView(lapBtn, LinearLayout.LayoutParams(0, dp(50), 0.9f))
         ctrlRow.addView(spacer(dp(6)))
-        ctrlRow.addView(saveBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
+        ctrlRow.addView(saveBtn, LinearLayout.LayoutParams(0, dp(50), 0.9f))
         ctrlRow.addView(spacer(dp(6)))
-        ctrlRow.addView(exitBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
+        ctrlRow.addView(exitBtn, LinearLayout.LayoutParams(0, dp(50), 0.9f))
 
         trainerView.addView(trainerStatusText)
         trainerView.addView(trainerGauge)
@@ -1433,18 +2125,26 @@ class HeadUnitActivity : AppCompatActivity() {
     }
 
     private fun openTrainerRemote(origin: String, code: String, secret: String) {
+        stopSensorsScan()
         showingTrainerRemote = true
-        showingSettings = false
         setScreenGround(FormTheme.OLED_BLACK)
+        topBar.setPadding(dp(16), 0, dp(16), 0)
+        contentHost.setPadding(dp(16), 0, dp(16), 0)
+        rideZoneBar.visibility = View.GONE
         homeView.visibility = View.GONE
+        activitiesView.visibility = View.GONE
+        screensView.visibility = View.GONE
+        sensorsView.visibility = View.GONE
         rideView.visibility = View.GONE
-        settingsView.visibility = View.GONE
+        djiSheetView.visibility = View.GONE
+        bottomNavBar.visibility = View.GONE
         trainerView.visibility = View.VISIBLE
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (code.isNotEmpty() && secret.isNotEmpty()) {
-            trainerStatusText.text = "TRAINER • Connecting ($code)…"
+            trainerStatusText.text = "TRAINER · Connecting ($code)…"
             trainerRemote.start(origin, code, secret)
         } else {
-            trainerStatusText.text = "TRAINER • Scan trainer QR in Form Mobile to hand off"
+            trainerStatusText.text = "TRAINER · Scan trainer QR in Form Mobile to hand off"
         }
     }
 
@@ -1459,83 +2159,23 @@ class HeadUnitActivity : AppCompatActivity() {
         lastTrainerSnap = s
         val profile = store.loadProfile()
         val conn = if (s.laptopConnected) "LIVE" else "WAITING"
-        val title = s.workoutName ?: s.stepLabel ?: s.controlMode.uppercase()
-        trainerStatusText.text = "TRAINER $conn • $title • ${formatSec(s.elapsedSec)}"
+        val title = s.workoutName ?: s.stepLabel ?: s.controlMode.uppercase(Locale.US)
+        trainerStatusText.text = "TRAINER $conn · $title · ${formatSec(s.elapsedSec)}"
         val tMin = s.targetWatts?.let { it - 10 }
         val tMax = s.targetWatts?.let { it + 10 }
         trainerGauge.update(s.powerWatts, profile.ftpWatts, tMin, tMax, s.powerWatts?.let { it / 72.0 })
         trainerMetricsText.text = String.format(
             Locale.US,
-            "%s bpm  •  %s rpm  •  %.1f km/h  •  %+.1f%%",
-            s.heartRateBpm?.toString() ?: "--",
-            s.cadenceRpm?.toString() ?: "--",
+            "%s bpm  ·  %s rpm  ·  %.1f km/h  ·  %+.1f%%",
+            s.heartRateBpm?.toString() ?: "—",
+            s.cadenceRpm?.toString() ?: "—",
             s.speedKmh ?: 0.0,
             s.gradePercent ?: 0.0
         )
-        trainerPauseBtn.text = if (s.paused) "RESUME" else "PAUSE"
+        trainerPauseBtn.text = if (s.paused) "Resume" else "Pause"
     }
 
-    private fun toggleSettings(show: Boolean) {
-        showingSettings = show
-        settingsView.visibility = if (show) View.VISIBLE else View.GONE
-        if (show) {
-            setScreenGround(FormTheme.GROUND)
-            homeView.visibility = View.GONE
-            rideView.visibility = View.GONE
-            trainerView.visibility = View.GONE
-            scanListContainer.removeAllViews()
-            recorder?.bleSensors?.startScan { devices -> renderScanList(devices) }
-        } else {
-            recorder?.bleSensors?.stopScan()
-            when {
-                showingTrainerRemote -> {
-                    setScreenGround(FormTheme.OLED_BLACK)
-                    trainerView.visibility = View.VISIBLE
-                }
-                currentSnap.isRecording -> {
-                    setScreenGround(FormTheme.OLED_BLACK)
-                    rideView.visibility = View.VISIBLE
-                }
-                else -> {
-                    setScreenGround(FormTheme.GROUND)
-                    homeView.visibility = View.VISIBLE
-                }
-            }
-        }
-    }
-
-    private fun renderScanList(devices: List<ScannedBleDevice>) {
-        scanListContainer.removeAllViews()
-        for (d in devices) {
-            val btn = makeSteelButton("[${d.kind}] ${d.name} (${d.rssi} dBm)", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
-                val canonicalRole = when (d.kind) {
-                    "DJI" -> "dji"
-                    "RADAR" -> "radar"
-                    "HR" -> "heartRate"
-                    "PWR" -> "power"
-                    else -> "speedCadence"
-                }
-                store.addOrUpdateDevice(
-                    com.formendurance.headunit.sync.SavedBleDevice(
-                        id = d.address,
-                        name = d.name,
-                        role = canonicalRole,
-                        macAddress = d.address
-                    )
-                )
-                when (d.kind) {
-                    "DJI" -> recorder?.djiRemote?.connect(d.address)
-                    "RADAR" -> recorder?.bleSensors?.connectSensor("radar", d.address)
-                    "HR" -> recorder?.bleSensors?.connectSensor("hr", d.address)
-                    "PWR" -> recorder?.bleSensors?.connectSensor("pwr", d.address)
-                    else -> recorder?.bleSensors?.connectSensor("csc", d.address)
-                }
-                toggleSettings(false)
-            }
-            scanListContainer.addView(btn)
-            scanListContainer.addView(spacer(dp(6)))
-        }
-    }
+    // ── Home Data & Screen Transitions ────────────────────────────────────────
 
     private fun pickTodaysWorkout(): SyncedWorkout? {
         val list = store.loadWorkouts()
@@ -1551,14 +2191,15 @@ class HeadUnitActivity : AppCompatActivity() {
         val c = selectedCourse()
         val count = store.loadCourses().size
         if (c == null) {
-            navRoutesLabel.text = if (count > 0) "Routes ($count)" else "Routes"
-            navRoutesLabel.setTextColor(FormTheme.MUTED)
-            freeRideSubtitleText.text = "FTP ${cachedProfile.ftpWatts} W · GPS · Radar · ClimbPro"
+            routesChipText.text = "Routes · $count"
+            routesChipText.setTextColor(FormTheme.MUTED)
+            freeRideSubtitleText.text = "GPS · Radar · ClimbPro"
         } else {
-            navRoutesLabel.text = "Route ON"
-            navRoutesLabel.setTextColor(FormTheme.ACCENT)
+            routesChipText.text = "Route · ${c.name}"
+            routesChipText.setTextColor(FormTheme.ACCENT)
             freeRideSubtitleText.text = "Route: ${c.name} (${String.format(Locale.US, "%.0f", c.distanceKm)} km)"
         }
+        updateProfileChip()
     }
 
     private fun refreshHomeWorkout() {
@@ -1587,7 +2228,6 @@ class HeadUnitActivity : AppCompatActivity() {
             )
         }
 
-        // Compute real "This week" totals from synced Form Endurance activity history (last 7 days)
         val weekAgoMs = System.currentTimeMillis() - 7L * 24L * 3600L * 1000L
         val allHistory = store.loadRideHistory()
         val weekEntries = allHistory.filter { it.optLong("startedAtMs", 0L) >= weekAgoMs }
@@ -1603,11 +2243,16 @@ class HeadUnitActivity : AppCompatActivity() {
             weekRightText.text = "${weekEntries.size} ${if (weekEntries.size == 1) "session" else "sessions"}"
             weekRightLabel.text = "this week"
         }
-        val targetSec = 6 * 3600f // 6h baseline weekly bar scale
-        val frac = (weekSec / targetSec).coerceIn(0.06f, 1f)
-        weekProgressFill.post {
-            val parentW = (weekProgressFill.parent as? View)?.width ?: return@post
-            weekProgressFill.layoutParams = FrameLayout.LayoutParams((parentW * frac).toInt().coerceAtLeast(dp(12)), dp(6))
+        val targetSec = 6 * 3600f
+        if (weekSec <= 0) {
+            weekProgressFill.visibility = View.GONE
+        } else {
+            weekProgressFill.visibility = View.VISIBLE
+            val frac = (weekSec / targetSec).coerceIn(0.04f, 1f)
+            weekProgressFill.post {
+                val parentW = (weekProgressFill.parent as? View)?.width ?: return@post
+                weekProgressFill.layoutParams = FrameLayout.LayoutParams((parentW * frac).toInt().coerceAtLeast(dp(10)), dp(6))
+            }
         }
     }
 
@@ -1617,37 +2262,49 @@ class HeadUnitActivity : AppCompatActivity() {
     }
 
     private fun showRideScreen() {
+        stopSensorsScan()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        showingSettings = false
         showingTrainerRemote = false
+        showingDjiSheet = false
+        setQuickDrawerOpen(false)
         setScreenGround(FormTheme.OLED_BLACK)
+        topBar.setPadding(dp(12), 0, dp(12), 0)
+        // Edge-to-edge 0dp horizontal padding on rideView so 1dp grid hairlines span full OLED width!
+        contentHost.setPadding(0, 0, 0, 0)
+        rideZoneBar.visibility = View.VISIBLE
+
         homeView.visibility = View.GONE
-        settingsView.visibility = View.GONE
+        activitiesView.visibility = View.GONE
+        screensView.visibility = View.GONE
+        sensorsView.visibility = View.GONE
         trainerView.visibility = View.GONE
+        djiSheetView.visibility = View.GONE
+        bottomNavBar.visibility = View.GONE
         rideView.visibility = View.VISIBLE
+
         updateRidePageVisibility()
+        renderStatusBar()
+        updateDrawerState()
+        if (currentSnap.isRecording) bindDynamicCells(currentSnap)
     }
 
     private fun showHomeScreen() {
-        showingSettings = false
-        showingTrainerRemote = false
-        setScreenGround(FormTheme.GROUND)
-        rideView.visibility = View.GONE
-        settingsView.visibility = View.GONE
-        trainerView.visibility = View.GONE
-        climbBannerText.visibility = View.GONE
-        homeView.visibility = View.VISIBLE
-        refreshHomeWorkout()
+        returnToRideAfterEdit = false
+        selectMainTab("overview")
     }
 
     private fun updateRidePageVisibility() {
+        val total = totalRidePages().coerceAtLeast(1)
+        ridePage = ridePage.coerceIn(0, total - 1)
         page0Workout.visibility = if (ridePage == 0) View.VISIBLE else View.GONE
-        page1Metrics.visibility = if (ridePage == 1) View.VISIBLE else View.GONE
-        page2Analytics.visibility = if (ridePage == 2) View.VISIBLE else View.GONE
-        page3Track.visibility = if (ridePage == 3) View.VISIBLE else View.GONE
-        val dots = (0..3).joinToString(" ") { if (it == ridePage) "●" else "○" }
-        pageDotsText.text = "$dots   (Tap/Vol± page • Hold Vol- DJI)"
+        for (i in dynamicPageViews.indices) {
+            dynamicPageViews[i].visibility = if (ridePage == i + 1) View.VISIBLE else View.GONE
+        }
+        page3Track.visibility = if (ridePage == total - 1) View.VISIBLE else View.GONE
+        rebuildPageIndicatorPills()
     }
+
+    // ── Live Telemetry Rendering ──────────────────────────────────────────────
 
     private val clockFormat = SimpleDateFormat("HH:mm", Locale.US)
 
@@ -1655,29 +2312,53 @@ class HeadUnitActivity : AppCompatActivity() {
         val s = currentSnap
         val clock = clockFormat.format(Date())
         val gpsTag = if (s.gpsLocked) "GPS" else "gps"
-        val hrTag = if (s.hrConnected) "HR" else "--"
-        val pwrTag = if (s.powerConnected) "PWR" else "---"
-        val radTag = if (s.radarConnected) " RAD" else ""
-        statusBarText.text = "$clock · ${s.batteryPercent}% · $gpsTag $hrTag $pwrTag$radTag"
+        val pwrTag = if (s.powerConnected) "PWR" else null
+        val hrTag = if (s.hrConnected) "HR" else null
+        val radTag = if (s.radarConnected) "RDR" else null
+        val tokens = listOfNotNull(gpsTag, pwrTag, hrTag, radTag, "${s.batteryPercent}%").joinToString(" · ")
+
+        if (s.isRecording && rideView.visibility == View.VISIBLE) {
+            when {
+                s.isPaused -> {
+                    topBarLeftText.text = "PAUSED"
+                    topBarLeftText.setTextColor(FormTheme.WARN_AMBER)
+                }
+                s.autoPaused -> {
+                    topBarLeftText.text = "AUTO-PAUSED"
+                    topBarLeftText.setTextColor(FormTheme.WARN_AMBER)
+                }
+                else -> {
+                    topBarLeftText.text = "RECORDING"
+                    topBarLeftText.setTextColor(FormTheme.INK)
+                }
+            }
+            topBarLeftText.textSize = 10.5f
+            topBarLeftText.letterSpacing = 0.12f
+            topBarLeftText.typeface = FormTheme.fontBold
+            topBarRightText.text = tokens
+            topBarRightText.setTextColor(if (!s.gpsLocked) FormTheme.WARN_AMBER else FormTheme.MUTED)
+        } else {
+            topBarLeftText.text = "$clock · $tokens"
+            topBarLeftText.setTextColor(FormTheme.MUTED)
+            topBarLeftText.textSize = 11f
+            topBarLeftText.letterSpacing = 0.0f
+            topBarLeftText.typeface = FormTheme.fontMedium
+            topBarRightText.text = syncStatus
+            topBarRightText.setTextColor(
+                if (syncStatus.contains("Connected", true) || syncStatus.contains("Synced", true)) {
+                    FormTheme.ACCENT
+                } else {
+                    FormTheme.DIM
+                }
+            )
+        }
 
         val dji = s.djiState
-        when {
-            !dji.connected -> {
-                djiButton.text = "DJI --"
-                djiButton.setTextColor(FormTheme.MUTED)
-                djiButton.background = keyBg(FormTheme.BTN_BG, FormTheme.BTN_BORDER)
-            }
-            dji.recording -> {
-                djiButton.text = "● REC ${formatSec(dji.recordingSec)}"
-                djiButton.setTextColor(FormTheme.INK)
-                djiButton.background = keyBg(FormTheme.ALERT_RED, FormTheme.ALERT_RED)
-            }
-            else -> {
-                val b = dji.batteryPercent?.let { " $it%" } ?: ""
-                djiButton.text = "DJI$b"
-                djiButton.setTextColor(FormTheme.ACCENT)
-                djiButton.background = keyBg(FormTheme.PAD_BG, FormTheme.ACCENT)
-            }
+        if (dji.recording) {
+            djiRecBadge.visibility = View.VISIBLE
+            djiRecBadge.text = "REC ${formatSec(dji.recordingSec)}"
+        } else {
+            djiRecBadge.visibility = View.GONE
         }
     }
 
@@ -1686,13 +2367,19 @@ class HeadUnitActivity : AppCompatActivity() {
         renderStatusBar()
         radarOverlay.update(s.radarTargets)
 
-        if (showingSettings) {
-            recorder?.bleSensors?.lastRadarPacketHex?.let { radarHexText.text = "Radar raw: $it" }
-            return
+        if (currentMainTab == "sensors" && sensorsView.visibility == View.VISIBLE) {
+            renderSensorsView()
         }
+        if (quickDrawerOpen) updateDrawerState()
         if (!s.isRecording) return
 
         val profile = cachedProfile
+
+        // 3dp Restrained Semantic Power Zone Bar
+        val pwr = s.power3sWatts ?: s.powerWatts
+        val wp = s.workoutProgress
+        val cur = wp?.current
+        rideZoneBar.setBackgroundColor(zoneBarColor(pwr, profile.ftpWatts, cur?.targetMinWatts, cur?.targetMaxWatts))
 
         // Priority alert banner: Crash SOS > Turn-by-Turn > Eat/Drink Fuel > Live Climb Banner
         climbProView.update(s.climbPro)
@@ -1726,7 +2413,7 @@ class HeadUnitActivity : AppCompatActivity() {
             s.climbPro == null && s.isClimbing -> {
                 climbBannerText.visibility = View.VISIBLE
                 val gStr = s.gradePercent?.let { String.format(Locale.US, "%.1f%%", it) } ?: ""
-                climbBannerText.text = "CLIMB  +$gStr  •  +${s.climbAscentM.toInt()} m  •  VAM ${s.liveVamMph}"
+                climbBannerText.text = "CLIMB  +$gStr  ·  +${s.climbAscentM.toInt()} m  ·  VAM ${s.liveVamMph}"
                 climbBannerText.setTextColor(FormTheme.ACCENT)
                 climbBannerText.background = keyBg(FormTheme.BTN_BG, FormTheme.ACCENT)
                 climbBannerText.setOnClickListener(null)
@@ -1737,14 +2424,12 @@ class HeadUnitActivity : AppCompatActivity() {
         }
 
         // Page 0: Arc Gauge + Workout
-        val wp = s.workoutProgress
-        val cur = wp?.current
         stepLabelText.text = cur?.label ?: if (s.autoPaused) "AUTO-PAUSED" else "FREE RIDE"
         stepTimerText.text = formatSec(wp?.stepRemainingSec ?: s.movingSec)
         nextStepText.text = wp?.next?.let { "NEXT: ${it.label} (${formatSec(it.durationSec)} @ ${it.targetLabel})" }
             ?: if (s.autoPaused) "Auto-paused — resume pedaling" else "Lap ${s.lapCount}"
 
-        powerArcGauge.update(s.power3sWatts ?: s.powerWatts, profile.ftpWatts, cur?.targetMinWatts, cur?.targetMaxWatts, s.wPerKg)
+        powerArcGauge.update(pwr, profile.ftpWatts, cur?.targetMinWatts, cur?.targetMaxWatts, s.wPerKg)
         if (wp != null) {
             rideGraphView.visibility = View.VISIBLE
             rideGraphView.update(wp.intervals, wp.totalElapsedSec, profile.ftpWatts, emptyList())
@@ -1753,39 +2438,26 @@ class HeadUnitActivity : AppCompatActivity() {
         }
         miniFooterText.text = String.format(
             Locale.US,
-            "%.1f km/h  •  %s bpm  •  %s rpm  •  %.1f km",
+            "%.1f km/h  ·  %s bpm  ·  %s rpm  ·  %.1f km",
             s.speedKmh,
-            s.heartRateBpm?.toString() ?: "--",
-            s.cadenceRpm?.toString() ?: "--",
+            s.heartRateBpm?.toString() ?: "—",
+            s.cadenceRpm?.toString() ?: "—",
             s.distanceM / 1000.0
         )
 
-        // Page 1: Metrics
-        cellSpeed.text = String.format(Locale.US, "%.1f", s.speedKmh)
-        cellPower.text = (s.power3sWatts ?: s.powerWatts)?.toString() ?: "--"
-        cellHr.text = s.heartRateBpm?.toString() ?: "--"
-        cellCadence.text = s.cadenceRpm?.toString() ?: "--"
-        cellDistance.text = String.format(Locale.US, "%.2f", s.distanceM / 1000.0)
-        cellTime.text = formatSec(s.movingSec)
-        cellElevation.text = s.altitudeM?.toInt()?.toString() ?: "--"
-        cellGrade.text = s.gradePercent?.let { String.format(Locale.US, "%+.1f", it) } ?: "--"
+        // Pages 1..N: Dynamic Custom Pages (Numeric + Live Graphs)
+        bindDynamicCells(s)
 
-        // Page 2: Deep Analytics
-        cellNp.text = s.normalizedPowerWatts?.toString() ?: "--"
-        cellIf.text = s.intensityFactor?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
-        cellTss.text = s.tss?.toInt()?.toString() ?: "--"
-        cellKj.text = s.workKj.toString()
-        cellWbal.text = "${s.wBalPercent}%"
-        cellWbal.setTextColor(
-            when {
-                s.wBalPercent < 25 -> FormTheme.ALERT_RED
-                s.wBalPercent < 55 -> FormTheme.INK
-                else -> FormTheme.ACCENT
-            }
-        )
-        cellVam.text = if (s.liveVamMph > 0) s.liveVamMph.toString() else "--"
-        cellWkg.text = s.wPerKg?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
-        cellAvgPwr.text = s.avgPowerWatts?.toString() ?: "--"
+        // Last Page: GPS Track, Loaded GPX Course & Sparkline
+        if (ridePage == totalRidePages() - 1) {
+            page3Track.update(
+                s.trackPreview,
+                s.powerSparkline,
+                profile.ftpWatts,
+                s.courseTrack,
+                s.climbPro?.offCourseMeters ?: 0.0
+            )
+        }
 
         // Relay Form Live Track telemetry over BLE every 5s when phone is connected
         if (liveTrackEnabled && companionServer.isPhoneConnected && s.movingSec != lastLiveRelaySec && s.movingSec % 5 == 0) {
@@ -1810,61 +2482,126 @@ class HeadUnitActivity : AppCompatActivity() {
             )
         }
 
-        // Page 3: GPS Track, Loaded GPX Course & Sparkline
-        if (ridePage == 3) {
-            page3Track.update(
-                s.trackPreview,
-                s.powerSparkline,
-                profile.ftpWatts,
-                s.courseTrack,
-                s.climbPro?.offCourseMeters ?: 0.0
-            )
+        // Update minimal gloved bottom bar for Recording vs Paused state
+        if (s.isPaused) {
+            rideLeftBtn.text = "Save"
+            rideLeftBtn.setTextColor(FormTheme.SUCCESS_TEXT)
+            rideLeftBtn.background = keyBg(FormTheme.SUCCESS_BG, FormTheme.SUCCESS_BORDER, radiusDp = 10)
+            rideRightBtn.text = "Resume"
+        } else {
+            rideLeftBtn.text = "Lap"
+            rideLeftBtn.setTextColor(FormTheme.INK)
+            rideLeftBtn.background = keyBg(FormTheme.BTN_BG, FormTheme.BTN_BORDER, radiusDp = 10)
+            rideRightBtn.text = "Pause"
         }
-
-        pauseBtn.text = if (s.isPaused) "RESUME" else "PAUSE"
+        updateDrawerState()
     }
 
-    private fun addMetricRow(parent: LinearLayout, labelLeft: String, labelRight: String): Pair<TextView, TextView> {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
-        val left = buildMetricCell(labelLeft)
-        val right = buildMetricCell(labelRight)
-        row.addView(left.first, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
-        row.addView(right.first, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
-        parent.addView(row)
-        return Pair(left.second, right.second)
-    }
-
-    private fun buildMetricCell(label: String): Pair<LinearLayout, TextView> {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                setColor(FormTheme.GROUND)
-                setStroke(dp(1), FormTheme.LINE)
+    private fun bindDynamicCells(s: LiveRideSnapshot) {
+        val wp = s.workoutProgress
+        val ftp = cachedProfile.ftpWatts
+        for (binding in dynamicBindings) {
+            when (binding) {
+                is DynamicCellBinding.Metric -> {
+                    val value = formatRichFieldValue(binding.fieldId, s)
+                    val missing = value == "—"
+                    binding.valueView.text = value
+                    binding.unitView?.visibility = if (missing) View.GONE else View.VISIBLE
+                    binding.valueView.setTextColor(
+                        when {
+                            missing -> FormTheme.DIM
+                            binding.fieldId == "wbal" -> when {
+                                s.wBalPercent < 25 -> FormTheme.ALERT_RED
+                                s.wBalPercent < 55 -> FormTheme.INK
+                                else -> FormTheme.ACCENT
+                            }
+                            else -> FormTheme.INK
+                        }
+                    )
+                }
+                is DynamicCellBinding.LiveGraph -> {
+                    when (binding.kind) {
+                        LiveMetricGraphView.MetricKind.POWER ->
+                            binding.graphView.update(s.powerSparkline, s.power3sWatts ?: s.powerWatts, LiveMetricGraphView.MetricKind.POWER)
+                        LiveMetricGraphView.MetricKind.HR ->
+                            binding.graphView.update(s.hrSparkline, s.heartRateBpm, LiveMetricGraphView.MetricKind.HR)
+                        LiveMetricGraphView.MetricKind.ELEVATION ->
+                            binding.graphView.update(s.elevationSparkline, s.altitudeM?.toFloat(), LiveMetricGraphView.MetricKind.ELEVATION)
+                    }
+                }
+                is DynamicCellBinding.WorkoutMiniGraph -> {
+                    binding.titleView.text = wp?.current?.label?.uppercase(Locale.US) ?: "WORKOUT · FREE RIDE"
+                    binding.graphView.update(
+                        wp?.intervals ?: emptyList(),
+                        wp?.totalElapsedSec ?: 0,
+                        ftp,
+                        emptyList()
+                    )
+                }
             }
         }
-        val lbl = TextView(this).apply {
-            text = label
-            setTextColor(FormTheme.MUTED)
-            textSize = 10f
-            letterSpacing = 0.11f
-            typeface = FormTheme.fontBold
-        }
-        val valView = TextView(this).apply {
-            text = "—"
-            setTextColor(FormTheme.INK)
-            textSize = 40f
-            letterSpacing = -0.03f
-            typeface = FormTheme.fontSemiBold
-            fontFeatureSettings = "tnum"
-        }
-        box.addView(lbl)
-        box.addView(valView)
-        return Pair(box, valView)
     }
+
+    /** Formats field value using live snapshot fields (including avg/max HR, max power, L/R balance, FTP). */
+    private fun formatRichFieldValue(fieldId: String, s: LiveRideSnapshot): String = when (fieldId) {
+        "maxPower" -> s.maxPowerWatts?.toString() ?: "—"
+        "ftp" -> s.ftpWatts.toString()
+        "lr" -> s.leftBalancePct?.let { "$it/${100 - it}" } ?: "—"
+        "avgHr" -> s.avgHrBpm?.toString() ?: "—"
+        "maxHr" -> s.maxHrBpm?.toString() ?: "—"
+        "avgCadence" -> s.avgCadenceRpm?.toString() ?: "—"
+        "avgSpeed" -> if (s.movingSec > 0) String.format(Locale.US, "%.1f", s.avgSpeedKmh) else "0.0"
+        else -> FieldFormatter.format(fieldId, s).second
+    }
+
+    private fun zoneBarColor(powerWatts: Int?, ftpWatts: Int, targetMin: Int?, targetMax: Int?): Int {
+        val p = powerWatts ?: return FormTheme.BAR_TRACK
+        if (targetMin != null && targetMax != null) {
+            return when {
+                p in targetMin..targetMax -> FormTheme.ACCENT
+                p < targetMin -> FormTheme.BAND_LOW
+                else -> FormTheme.BAND_HIGH
+            }
+        }
+        val ratio = p.toFloat() / ftpWatts.coerceAtLeast(100)
+        return when {
+            ratio < 0.56f -> FormTheme.BAND_LOW
+            ratio < 0.76f -> FormTheme.ACCENT
+            ratio < 1.06f -> FormTheme.BAND_HIGH
+            else -> FormTheme.BAND_STRAIN
+        }
+    }
+
+    // ── Shared Steel View Helpers ─────────────────────────────────────────────
+
+    private fun makeRideKey(text: String, bgColor: Int, fgColor: Int, borderColor: Int, onClick: () -> Unit): Button =
+        Button(this).apply {
+            this.text = text
+            isAllCaps = false
+            stateListAnimator = null
+            setTextColor(fgColor)
+            textSize = 14f
+            letterSpacing = -0.01f
+            typeface = FormTheme.fontSemiBold
+            background = keyBg(bgColor, borderColor, radiusDp = 10)
+            setOnClickListener { onClick() }
+        }
+
+    private fun makeDrawerTile(text: String, bgColor: Int, fgColor: Int, borderColor: Int, onClick: () -> Unit): Button =
+        Button(this).apply {
+            this.text = text
+            isAllCaps = false
+            stateListAnimator = null
+            setTextColor(fgColor)
+            textSize = 13f
+            letterSpacing = -0.01f
+            typeface = FormTheme.fontSemiBold
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            background = keyBg(bgColor, borderColor, radiusDp = 12)
+            setPadding(dp(8), 0, dp(8), 0)
+            setOnClickListener { onClick() }
+        }
 
     private fun makeSteelButton(
         text: String,
@@ -1887,18 +2624,6 @@ class HeadUnitActivity : AppCompatActivity() {
             setOnClickListener { onClick() }
         }
 
-    private fun makeSmallButton(text: String, bgColor: Int, fgColor: Int, onClick: () -> Unit): Button =
-        Button(this).apply {
-            this.text = text
-            isAllCaps = false
-            stateListAnimator = null
-            setTextColor(fgColor)
-            textSize = 12f
-            typeface = FormTheme.fontSemiBold
-            background = keyBg(bgColor, FormTheme.LINE, 10)
-            setOnClickListener { onClick() }
-        }
-
     private fun keyBg(bgColor: Int, borderColor: Int, radiusDp: Int = 10) = GradientDrawable().apply {
         setColor(bgColor)
         cornerRadius = dp(radiusDp).toFloat()
@@ -1912,5 +2637,105 @@ class HeadUnitActivity : AppCompatActivity() {
         val h = totalSec / 3600; val m = (totalSec % 3600) / 60; val s = totalSec % 60
         return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
         else String.format(Locale.US, "%02d:%02d", m, s)
+    }
+
+    /** Crisp monochrome play triangle glyph (zero system emojis). */
+    private class PlayTriangleView(context: Context, color: Int) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            style = Paint.Style.FILL
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val path = Path()
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            path.reset()
+            path.moveTo(w * 0.22f, h * 0.14f)
+            path.lineTo(w * 0.86f, h * 0.50f)
+            path.lineTo(w * 0.22f, h * 0.86f)
+            path.close()
+            canvas.drawPath(path, paint)
+        }
+    }
+
+    /**
+     * FrameLayout with gloved horizontal swipe (left/right page flip) + single-tap page flip.
+     * Intercepts clean horizontal drags (>48dp and 1.25x steeper than vertical) without
+     * interfering with vertical motion.
+     */
+    private class SwipeFrameLayout(
+        context: Context,
+        private val onSwipeLeft: () -> Unit,
+        private val onSwipeRight: () -> Unit,
+        private val onTap: () -> Unit
+    ) : FrameLayout(context) {
+        private val swipeThresholdPx = 48f * context.resources.displayMetrics.density
+        private var downX = 0f
+        private var downY = 0f
+        private var handledSwipe = false
+
+        private val detector = GestureDetector(
+            context,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent): Boolean = true
+
+                override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                    onTap()
+                    return true
+                }
+
+                override fun onFling(
+                    e1: MotionEvent?,
+                    e2: MotionEvent,
+                    velocityX: Float,
+                    velocityY: Float
+                ): Boolean {
+                    val start = e1 ?: return false
+                    val dx = e2.x - start.x
+                    val dy = e2.y - start.y
+                    if (abs(dx) > swipeThresholdPx && abs(dx) > abs(dy) * 1.25f) {
+                        handledSwipe = true
+                        if (dx < 0f) onSwipeLeft() else onSwipeRight()
+                        return true
+                    }
+                    return false
+                }
+            }
+        )
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x
+                    downY = ev.y
+                    handledSwipe = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.x - downX
+                    val dy = ev.y - downY
+                    if (abs(dx) > swipeThresholdPx * 0.6f && abs(dx) > abs(dy) * 1.25f) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            val handled = detector.onTouchEvent(event)
+            if (event.actionMasked == MotionEvent.ACTION_UP && !handledSwipe) {
+                val dx = event.x - downX
+                val dy = event.y - downY
+                if (abs(dx) > swipeThresholdPx && abs(dx) > abs(dy) * 1.25f) {
+                    handledSwipe = true
+                    if (dx < 0f) onSwipeLeft() else onSwipeRight()
+                    return true
+                }
+            }
+            return handled || true
+        }
     }
 }

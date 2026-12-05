@@ -258,9 +258,13 @@ class BleCompanionServer(
             characteristic: BluetoothGattCharacteristic
         ) {
             if (characteristic.uuid == UUID_STATUS_READ) {
+                val appVersion = runCatching {
+                    @Suppress("DEPRECATION")
+                    context.packageManager.getPackageInfo(context.packageName, 0).versionName
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: "1.0.0"
                 val json = JSONObject().apply {
                     put("pendingRides", store.listPendingFits().size)
-                    put("version", "0.1.0")
+                    put("version", appVersion)
                 }.toString().toByteArray(Charsets.UTF_8)
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, json)
             } else {
@@ -398,7 +402,7 @@ class BleCompanionServer(
                 val list = (0 until arr.length()).mapNotNull {
                     arr.optJSONObject(it)?.let { o -> com.formendurance.headunit.model.SyncedComputerProfile.fromJson(o) }
                 }
-                store.saveComputerProfiles(list)
+                store.mergeComputerProfiles(list)
             }
             root.optJSONArray("activities")?.let { arr ->
                 val list = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
@@ -406,7 +410,26 @@ class BleCompanionServer(
             }
             handler.post { onWorkoutsUpdated() }
             val mergedArr = JSONArray().apply { store.loadSavedDevices().forEach { put(it.toJson()) } }
-            sendResp(device, JSONObject().put("ok", true).put("synced", true).put("devices", mergedArr))
+            val profilesArr = JSONArray().apply { store.loadComputerProfiles().forEach { put(it.toJson()) } }
+            val fullResp = JSONObject()
+                .put("ok", true)
+                .put("synced", true)
+                .put("devices", mergedArr)
+                .put("computerProfiles", profilesArr)
+            val maxNotify = (negotiatedMtu - 4).coerceAtLeast(180)
+            if (fullResp.toString().toByteArray(Charsets.UTF_8).size <= maxNotify) {
+                sendResp(device, fullResp)
+            } else {
+                sendResp(
+                    device,
+                    JSONObject()
+                        .put("ok", true)
+                        .put("synced", true)
+                        .put("devices", mergedArr)
+                        .put("computerProfilesChunked", true)
+                )
+            }
+            store.hasLocalProfileEdits = false
             onStatusChanged("Synced")
         }.onFailure {
             sendResp(device, JSONObject().put("ok", false).put("error", it.message ?: "parse_error"))
@@ -421,6 +444,10 @@ class BleCompanionServer(
                     rides.put(JSONObject().put("id", f.nameWithoutExtension).put("bytes", f.length()))
                 }
                 sendResp(device, JSONObject().put("ok", true).put("rides", rides))
+            }
+            cmd == "GET_PROFILES" -> {
+                val profilesArr = JSONArray().apply { store.loadComputerProfiles().forEach { put(it.toJson()) } }
+                streamBytesToPhone(device, profilesArr.toString().toByteArray(Charsets.UTF_8))
             }
             cmd.startsWith("GET_RIDE:") -> {
                 val id = cmd.removePrefix("GET_RIDE:").trim()
