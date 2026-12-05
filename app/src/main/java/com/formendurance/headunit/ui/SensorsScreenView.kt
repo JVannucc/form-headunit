@@ -31,7 +31,10 @@ data class SensorsViewState(
     val liveHrBpm: Int? = null,
     val liveCadenceRpm: Int? = null,
     val radarLightMode: RadarLightMode = RadarLightMode.DAY_FLASH,
-    val radarTargetCount: Int = 0
+    val radarTargetCount: Int = 0,
+    val wifiEnabled: Boolean = false,
+    val wifiConnected: Boolean = false,
+    val wifiSsid: String? = null
 )
 
 /**
@@ -45,7 +48,9 @@ class SensorsScreenView(
     private val onPairDevice: (ScannedBleDevice) -> Unit,
     private val onForgetDevice: (SavedBleDevice) -> Unit,
     private val onSelectRadarLightMode: (RadarLightMode) -> Unit,
-    private val onOpenDjiRemote: () -> Unit
+    private val onOpenDjiRemote: () -> Unit,
+    private val onToggleWifi: (enable: Boolean) -> Unit,
+    private val onOpenWifiNetworks: () -> Unit
 ) : FrameLayout(context) {
 
     private val scanToggleBtn: Button
@@ -185,7 +190,10 @@ class SensorsScreenView(
         // 5. DJI Osmo Action 4
         addDjiGroupCard(state)
 
-        // 6. Nearby Bluetooth Scan Results
+        // 6. Wi-Fi & OTA Updates
+        addWifiGroupCard(state)
+
+        // 7. Nearby Bluetooth Scan Results
         addNearbyDevicesCard(state)
     }
 
@@ -379,6 +387,143 @@ class SensorsScreenView(
             setOnClickListener { onOpenDjiRemote() }
         }
         btnWrap.addView(djiBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)))
+        card.addView(btnWrap)
+
+        groupsHost.addView(card)
+        groupsHost.addView(spacer(dp(16)))
+    }
+
+    private fun addWifiGroupCard(state: SensorsViewState) {
+        groupsHost.addView(buildEyebrow("WI-FI & OTA UPDATES"))
+        val card = buildGroupCard()
+
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(58)
+            setPadding(0, dp(10), 0, dp(10))
+        }
+        row.addView(buildIconTile(SensorGlyph.WIFI, active = state.wifiConnected))
+
+        val textCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(12)
+                marginEnd = dp(8)
+            }
+        }
+        val topLine = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        topLine.addView(
+            TextView(context).apply {
+                text = "Wi-Fi"
+                setTextColor(FormTheme.INK)
+                textSize = 14.5f
+                typeface = FormTheme.fontSemiBold
+                maxLines = 1
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        val badgeText = when {
+            state.wifiConnected -> "CONNECTED"
+            state.wifiEnabled -> "ON"
+            else -> "OFF"
+        }
+        topLine.addView(
+            TextView(context).apply {
+                text = badgeText
+                setTextColor(if (state.wifiConnected) FormTheme.SUCCESS_TEXT else FormTheme.MUTED)
+                textSize = 8.5f
+                letterSpacing = 0.09f
+                typeface = FormTheme.fontBold
+                background = FormTheme.surfaceDrawable(
+                    context,
+                    fillColor = if (state.wifiConnected) FormTheme.SUCCESS_BG else FormTheme.ELEVATED,
+                    strokeColor = if (state.wifiConnected) FormTheme.SUCCESS_BORDER else FormTheme.LINE,
+                    radiusDp = 999f,
+                    strokeWidthDp = 1f
+                )
+                setPadding(dp(7), dp(2), dp(7), dp(2))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(6) }
+            }
+        )
+        textCol.addView(topLine)
+
+        val subText = when {
+            state.wifiConnected -> "${state.wifiSsid ?: "Connected"} · Fast 3s OTA ready"
+            state.wifiEnabled -> "Connecting to saved Wi-Fi…"
+            else -> "Off for battery · auto-wakes for OTA"
+        }
+        textCol.addView(
+            TextView(context).apply {
+                text = subText
+                setTextColor(if (state.wifiConnected) FormTheme.SUCCESS_TEXT else FormTheme.MUTED)
+                textSize = 12f
+                typeface = if (state.wifiConnected) FormTheme.fontMedium else FormTheme.fontRegular
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(2), 0, 0)
+            }
+        )
+        row.addView(textCol)
+
+        row.addView(
+            Button(context).apply {
+                text = if (state.wifiEnabled) "Turn Off" else "Turn On"
+                isAllCaps = false
+                stateListAnimator = null
+                textSize = 12f
+                typeface = FormTheme.fontSemiBold
+                setTextColor(if (state.wifiEnabled) FormTheme.INK else FormTheme.BLACK)
+                background = FormTheme.surfaceDrawable(
+                    context,
+                    fillColor = if (state.wifiEnabled) FormTheme.BTN_BG else FormTheme.CTA_BG,
+                    strokeColor = if (state.wifiEnabled) FormTheme.LINE else null,
+                    radiusDp = 999f,
+                    strokeWidthDp = if (state.wifiEnabled) 1f else 0f
+                )
+                minHeight = dp(36)
+                minimumHeight = dp(36)
+                minWidth = dp(76)
+                minimumWidth = dp(76)
+                setPadding(dp(14), 0, dp(14), 0)
+                setOnClickListener { onToggleWifi(!state.wifiEnabled) }
+            }
+        )
+        card.addView(row)
+        card.addView(hairline())
+
+        val btnWrap = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, dp(10))
+        }
+        val netBtn = Button(context).apply {
+            text = "Choose Wi-Fi Network"
+            isAllCaps = false
+            stateListAnimator = null
+            textSize = 13.5f
+            typeface = FormTheme.fontSemiBold
+            setTextColor(FormTheme.INK)
+            background = FormTheme.surfaceDrawable(
+                context,
+                fillColor = FormTheme.BTN_BG,
+                strokeColor = FormTheme.LINE,
+                radiusDp = 999f,
+                strokeWidthDp = 1f
+            )
+            minHeight = dp(44)
+            minimumHeight = dp(44)
+            setPadding(dp(16), 0, dp(16), 0)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setOnClickListener { onOpenWifiNetworks() }
+        }
+        btnWrap.addView(netBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)))
         card.addView(btnWrap)
 
         groupsHost.addView(card)
@@ -662,7 +807,7 @@ class SensorsScreenView(
 
     // ── Monochrome Vector Sensor Glyphs (zero system emojis) ──
 
-    private enum class SensorGlyph { POWER, HEART, CADENCE, RADAR, CAMERA, BLUETOOTH }
+    private enum class SensorGlyph { POWER, HEART, CADENCE, RADAR, CAMERA, WIFI, BLUETOOTH }
 
     private class SensorGlyphView(
         context: Context,
@@ -729,6 +874,15 @@ class SensorsScreenView(
                     canvas.drawRoundRect(rect, 2.8f * u, 2.8f * u, stroke)
                     canvas.drawCircle(12f * u, 12.5f * u, 3.2f * u, stroke)
                     canvas.drawCircle(17.2f * u, 9.5f * u, 1f * u, fill)
+                }
+                SensorGlyph.WIFI -> {
+                    canvas.drawCircle(12f * u, 18.5f * u, 1.5f * u, fill)
+                    rect.set(7.5f * u, 13.5f * u, 16.5f * u, 22.5f * u)
+                    canvas.drawArc(rect, 222f, 96f, false, stroke)
+                    rect.set(4f * u, 9.5f * u, 20f * u, 25.5f * u)
+                    canvas.drawArc(rect, 225f, 90f, false, stroke)
+                    rect.set(0.8f * u, 5.5f * u, 23.2f * u, 27.9f * u)
+                    canvas.drawArc(rect, 230f, 80f, false, stroke)
                 }
                 SensorGlyph.BLUETOOTH -> {
                     path.reset()

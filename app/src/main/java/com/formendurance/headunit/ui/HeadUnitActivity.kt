@@ -16,6 +16,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.GestureDetector
@@ -46,6 +47,7 @@ import com.formendurance.headunit.service.RideRecorderService
 import com.formendurance.headunit.sync.BleCompanionServer
 import com.formendurance.headunit.sync.LocalStore
 import com.formendurance.headunit.sync.SavedBleDevice
+import com.formendurance.headunit.sync.WifiController
 import com.formendurance.headunit.trainer.TrainerRemoteClient
 import com.formendurance.headunit.trainer.TrainerRemoteSnapshot
 import org.json.JSONObject
@@ -305,6 +307,7 @@ class HeadUnitActivity : AppCompatActivity() {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             splashOverlay.playWake(currentSnap.batteryPercent)
         }
+        if (currentMainTab == "sensors") renderSensorsView(force = true)
     }
 
     override fun onStop() {
@@ -372,8 +375,20 @@ class HeadUnitActivity : AppCompatActivity() {
         val dpm = getSystemService(DevicePolicyManager::class.java)
         val admin = ComponentName(this, HeadUnitDeviceAdminReceiver::class.java)
         if (dpm.isDeviceOwnerApp(packageName)) {
-            dpm.setLockTaskPackages(admin, arrayOf(packageName))
+            dpm.setLockTaskPackages(admin, arrayOf(packageName, "com.android.settings"))
             runCatching { startLockTask() }
+        }
+    }
+
+    private fun openWifiSettingsPanel() {
+        WifiController.setWifiEnabled(this, true)
+        val panel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Intent(Settings.Panel.ACTION_WIFI)
+        } else {
+            Intent(Settings.ACTION_WIFI_SETTINGS)
+        }
+        runCatching { startActivity(panel) }.onFailure {
+            runCatching { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
         }
     }
 
@@ -757,7 +772,20 @@ class HeadUnitActivity : AppCompatActivity() {
                 updateDrawerState()
                 renderSensorsView(force = true)
             },
-            onOpenDjiRemote = { toggleDjiSheet(true) }
+            onOpenDjiRemote = { toggleDjiSheet(true) },
+            onToggleWifi = { enable ->
+                val ok = WifiController.setWifiEnabled(this, enable)
+                if (!ok) {
+                    openWifiSettingsPanel()
+                } else {
+                    syncStatus = if (enable) "Wi-Fi On" else "Wi-Fi Off"
+                    renderStatusBar()
+                    renderSensorsView(force = true)
+                    uiHandler.postDelayed({ if (currentMainTab == "sensors") renderSensorsView(force = true) }, 1200L)
+                    uiHandler.postDelayed({ if (currentMainTab == "sensors") renderSensorsView(force = true) }, 3500L)
+                }
+            },
+            onOpenWifiNetworks = { openWifiSettingsPanel() }
         ).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -792,6 +820,7 @@ class HeadUnitActivity : AppCompatActivity() {
         if (!::sensorsView.isInitialized) return
         val s = currentSnap
         val lightMode = recorder?.bleSensors?.radarLightMode ?: RadarLightMode.DAY_FLASH
+        val wifi = WifiController.getStatus(this)
         sensorsView.render(
             SensorsViewState(
                 savedDevices = store.loadSavedDevices(),
@@ -805,7 +834,10 @@ class HeadUnitActivity : AppCompatActivity() {
                 liveHrBpm = s.heartRateBpm,
                 liveCadenceRpm = s.cadenceRpm,
                 radarLightMode = lightMode,
-                radarTargetCount = s.radarTargets.size
+                radarTargetCount = s.radarTargets.size,
+                wifiEnabled = wifi.enabled,
+                wifiConnected = wifi.connected,
+                wifiSsid = wifi.ssid
             ),
             force = force
         )

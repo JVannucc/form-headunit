@@ -75,7 +75,8 @@ object OtaUpdater {
         context: Context,
         urlString: String,
         expectedSha256: String? = null,
-        onStatus: (String) -> Unit
+        onStatus: (String) -> Unit,
+        onFinished: ((Boolean) -> Unit)? = null
     ) {
         Thread {
             runCatching {
@@ -87,6 +88,7 @@ object OtaUpdater {
                 }
                 if (conn.responseCode !in 200..299) {
                     onStatus("OTA HTTP ${conn.responseCode}")
+                    onFinished?.invoke(false)
                     return@Thread
                 }
                 val total = conn.contentLengthLong.coerceAtLeast(1L)
@@ -112,8 +114,10 @@ object OtaUpdater {
                 onStatus("Installing OTA…")
                 val err = installApkSilently(context, dest, expectedSha256)
                 onStatus(if (err == null) "OTA Restarting…" else "OTA Err: $err")
+                onFinished?.invoke(err == null)
             }.onFailure {
                 onStatus("OTA Failed: ${it.message ?: "net"}")
+                onFinished?.invoke(false)
             }
         }.start()
     }

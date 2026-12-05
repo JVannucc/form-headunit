@@ -18,8 +18,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
@@ -264,10 +262,13 @@ class BleCompanionServer(
                     @Suppress("DEPRECATION")
                     context.packageManager.getPackageInfo(context.packageName, 0).versionName
                 }.getOrNull()?.takeIf { it.isNotBlank() } ?: "1.0.0"
+                val wifi = WifiController.getStatus(context)
                 val json = JSONObject().apply {
                     put("pendingRides", store.listPendingFits().size)
                     put("version", appVersion)
-                    put("wifi", hasInternet())
+                    put("wifi", wifi.hasInternet)
+                    put("wifiOn", wifi.enabled)
+                    put("autoWifiOta", true)
                 }.toString().toByteArray(Charsets.UTF_8)
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, json)
             } else {
@@ -486,18 +487,51 @@ class BleCompanionServer(
                 val parts = cmd.removePrefix("OTA_URL:").split("|")
                 val url = parts.getOrNull(0)?.trim().orEmpty()
                 val sha = parts.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
-                when {
-                    !hasInternet() -> {
-                        sendResp(device, JSONObject().put("ok", false).put("error", "no_wifi"))
-                    }
-                    url.startsWith("http") -> {
-                        sendResp(device, JSONObject().put("ok", true).put("otaUrlStarted", true))
-                        OtaUpdater.downloadAndInstallFromUrl(context, url, sha) { s -> onStatusChanged(s) }
-                    }
-                    else -> {
-                        sendResp(device, JSONObject().put("ok", false).put("error", "bad_ota_url"))
-                    }
+                if (!url.startsWith("http")) {
+                    sendResp(device, JSONObject().put("ok", false).put("error", "bad_ota_url"))
+                    return
                 }
+                Thread {
+                    val alreadyOnline = WifiController.hasInternet(context)
+                    val wifiWasEnabled = WifiController.isWifiEnabled(context)
+                    if (!alreadyOnline) {
+                        if (!wifiWasEnabled) {
+                            onStatusChanged("Waking Wi-Fi for OTA…")
+                            WifiController.setWifiEnabled(context, true)
+                        }
+                        if (!WifiController.waitForInternet(context, 12_000L)) {
+                            if (!wifiWasEnabled) {
+                                WifiController.setWifiEnabled(context, false)
+                            }
+                            onStatusChanged("No Wi-Fi · BLE Ready")
+                            sendResp(device, JSONObject().put("ok", false).put("error", "no_wifi"))
+                            return@Thread
+                        }
+                    }
+                    val autoTurnOff = !wifiWasEnabled
+                    if (autoTurnOff) {
+                        WifiController.setAutoOffPending(context, true)
+                    }
+                    sendResp(
+                        device,
+                        JSONObject()
+                            .put("ok", true)
+                            .put("otaUrlStarted", true)
+                            .put("wokeWifi", autoTurnOff)
+                    )
+                    OtaUpdater.downloadAndInstallFromUrl(
+                        context = context,
+                        urlString = url,
+                        expectedSha256 = sha,
+                        onStatus = { s -> onStatusChanged(s) },
+                        onFinished = { ok ->
+                            if (!ok && autoTurnOff) {
+                                WifiController.setAutoOffPending(context, false)
+                                WifiController.setWifiEnabled(context, false)
+                            }
+                        }
+                    )
+                }.start()
             }
             cmd.startsWith("TRAINER_LINK:") -> {
                 // Format: TRAINER_LINK:<origin>|<code>|<secret>
@@ -522,14 +556,6 @@ class BleCompanionServer(
             }
         }
     }
-
-    private fun hasInternet(): Boolean = runCatching {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val net = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(net) ?: return false
-        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-    }.getOrDefault(false)
 
     private fun sendResp(device: BluetoothDevice, json: JSONObject) {
         val body = json.toString().toByteArray(Charsets.UTF_8)
