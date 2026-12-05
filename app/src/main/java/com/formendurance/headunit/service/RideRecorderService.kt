@@ -1,0 +1,697 @@
+package com.formendurance.headunit.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.content.IntentFilter
+import android.location.Location
+import android.os.BatteryManager
+import android.os.Binder
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import com.formendurance.headunit.analytics.RideAnalyticsEngine
+import com.formendurance.headunit.audio.AudioCueEngine
+import com.formendurance.headunit.fit.FitWriter
+import com.formendurance.headunit.model.FinishedRide
+import com.formendurance.headunit.model.FlatInterval
+import com.formendurance.headunit.model.LiveRideSnapshot
+import com.formendurance.headunit.model.RideLap
+import com.formendurance.headunit.model.RidePause
+import com.formendurance.headunit.model.RideRecord
+import com.formendurance.headunit.model.RideTotals
+import com.formendurance.headunit.model.SyncedWorkout
+import com.formendurance.headunit.model.WorkoutProgress
+import com.formendurance.headunit.sensors.BarometerTracker
+import com.formendurance.headunit.sensors.BleSensorManager
+import com.formendurance.headunit.sensors.DjiActionRemote
+import com.formendurance.headunit.sensors.GpsTracker
+import com.formendurance.headunit.sync.LocalStore
+import java.util.TimeZone
+import kotlin.math.pow
+
+/**
+ * Foreground service owning the 1 Hz ride loop, GPS, Barometer, BLE sensors,
+ * DJI Action 4 remote, Skiba W'bal, Climb Detector, Audio/Haptic cues, and FIT output.
+ */
+class RideRecorderService : Service() {
+
+    inner class LocalBinder : Binder() {
+        val service: RideRecorderService get() = this@RideRecorderService
+    }
+
+    private val binder = LocalBinder()
+    private val handler = Handler(Looper.getMainLooper())
+
+    lateinit var store: LocalStore; private set
+    lateinit var bleSensors: BleSensorManager; private set
+    lateinit var djiRemote: DjiActionRemote; private set
+    lateinit var audioCues: AudioCueEngine; private set
+    private val analytics = RideAnalyticsEngine()
+    private val climbProEngine = com.formendurance.headunit.analytics.ClimbProEngine()
+    private val fuelEngine = com.formendurance.headunit.analytics.FuelReminderEngine()
+    private val turnCueEngine = com.formendurance.headunit.analytics.TurnCueEngine()
+    private lateinit var crashDetector: com.formendurance.headunit.sensors.CrashDetector
+    private var activeCourseCoords: List<Pair<Double, Double>> = emptyList()
+    private var lastClimbPro: com.formendurance.headunit.model.ClimbProState? = null
+    private var activeFuelMsg: String? = null
+    private var activeTurnText: String? = null
+    private var crashDetected: Boolean = false
+    private var crashCountdownSec: Int = 0
+    private var crashSosDispatched: Boolean = false
+    var onCrashSosFire: ((lat: Double?, lon: Double?) -> Unit)? = null
+    private lateinit var barometer: BarometerTracker
+    private lateinit var gps: GpsTracker
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    var onSnapshot: ((LiveRideSnapshot) -> Unit)? = null
+
+    private var isRecording = false
+    private var isPaused = false
+    private var startedAtMs = 0L
+    private var pauseStartMs: Long? = null
+    private var movingSec = 0
+
+    private var lastGpsLoc: Location? = null
+    private var distanceM = 0.0
+    private var speedMps = 0.0
+    private var maxSpeedMps = 0.0
+
+    private var gradeRefDistM = 0.0
+    private var gradeRefAltM: Double? = null
+    private var currentGradePct: Double? = null
+
+    private val power3sWindow = ArrayDeque<Int>()
+    private val power30sWindow = ArrayDeque<Int>()
+    private var npFourthSum = 0.0
+    private var npSampleCount = 0
+    private var powerSum = 0L
+    private var powerCount = 0
+    private var maxPower = 0
+    private var workJoules = 0L
+
+    private var hrSum = 0L; private var hrCount = 0; private var maxHr = 0
+    private var cadSum = 0L; private var cadCount = 0; private var maxCad = 0
+
+    private val records = mutableListOf<RideRecord>()
+    private val trackPreview = mutableListOf<Pair<Double, Double>>()
+    private val pauses = mutableListOf<RidePause>()
+    private val laps = mutableListOf<RideLap>()
+    private var lapStartMs = 0L
+    private var lapStartRecordIdx = 0
+    private var lapStartDistM = 0.0
+    private var lapStartAscentM = 0.0
+    private var lapStartDescentM = 0.0
+
+    // Structured workout + cue state
+    private var activeWorkoutName: String? = null
+    private var activeIntervals: List<FlatInterval> = emptyList()
+    private var workoutElapsedSec = 0
+    private var lastStepIndex = -1
+    private var hadRadarThreat = false
+    private var cachedProfile = com.formendurance.headunit.model.AthleteProfile()
+    private var cachedBatteryPct = 100
+    private var lastBatteryReadMs = 0L
+
+    private val tickRunnable = object : Runnable {
+        override fun run() {
+            tick1Hz()
+            handler.postDelayed(this, 1_000L)
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        store = LocalStore(this)
+        cachedProfile = store.loadProfile()
+        audioCues = AudioCueEngine(this)
+        bleSensors = BleSensorManager(this)
+        djiRemote = DjiActionRemote(this) { emitSnapshot() }
+        barometer = BarometerTracker(this)
+        gps = GpsTracker(this) { loc -> onGpsFix(loc) }
+        crashDetector = com.formendurance.headunit.sensors.CrashDetector(this) {
+            if (isRecording && !crashDetected) {
+                crashDetected = true
+                crashCountdownSec = 30
+                crashSosDispatched = false
+                audioCues.radarAlert(true)
+                emitSnapshot()
+            }
+        }
+
+        startForegroundNotification()
+        gps.start()
+        barometer.start()
+        reconnectSavedSensors()
+        handler.post(tickRunnable)
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onDestroy() {
+        handler.removeCallbacks(tickRunnable)
+        gps.stop()
+        barometer.stop()
+        bleSensors.disconnectAll()
+        djiRemote.disconnect()
+        audioCues.release()
+        releaseWakeLock()
+        super.onDestroy()
+    }
+
+    fun reconnectSavedSensors() {
+        val all = store.loadSavedDevices()
+        val roleMap = mapOf(
+            "heartRate" to "hr",
+            "power" to "pwr",
+            "speedCadence" to "csc",
+            "radar" to "radar"
+        )
+        val unresolved = mutableListOf<Pair<String, String>>()
+        for (dev in all) {
+            if (dev.role == "dji") {
+                dev.macAddress?.let { djiRemote.connect(it) }
+                continue
+            }
+            val internalRole = roleMap[dev.role] ?: continue
+            if (dev.macAddress != null) {
+                bleSensors.connectSensor(internalRole, dev.macAddress)
+            } else {
+                unresolved += Pair(internalRole, dev.name)
+            }
+        }
+        // Legacy single-address fallback
+        store.getPairedAddress("hr")?.let { bleSensors.connectSensor("hr", it) }
+        store.getPairedAddress("pwr")?.let { bleSensors.connectSensor("pwr", it) }
+        store.getPairedAddress("csc")?.let { bleSensors.connectSensor("csc", it) }
+        store.getPairedAddress("radar")?.let { bleSensors.connectSensor("radar", it) }
+        store.getPairedAddress("dji")?.let { djiRemote.connect(it) }
+
+        if (unresolved.isNotEmpty()) {
+            bleSensors.resolveByNameIfNeeded(unresolved) { internalRole, name, mac ->
+                val canonicalRole = roleMap.entries.firstOrNull { it.value == internalRole }?.key ?: internalRole
+                store.addOrUpdateDevice(
+                    com.formendurance.headunit.sync.SavedBleDevice(
+                        id = mac, name = name, role = canonicalRole, macAddress = mac
+                    )
+                )
+            }
+        }
+    }
+
+    fun toggleDjiRecording() {
+        val nextRec = !djiRemote.state.recording
+        djiRemote.toggleRecording()
+        audioCues.cameraToggle(nextRec)
+    }
+
+    /**
+     * Deep-Sleep Standby power management:
+     * When the screen turns off and NO ride is recording, immediately stop GPS, barometer,
+     * and BLE sensor connections so Android enters Deep Doze (~1-2% battery drain / 24h)
+     * while waking instantaneously (<0.2s) on the next power-button press.
+     */
+    fun enterStandbyIfIdle() {
+        if (isRecording) return
+        handler.removeCallbacks(tickRunnable)
+        gps.stop()
+        barometer.stop()
+        bleSensors.disconnectAll()
+        djiRemote.disconnect()
+        releaseWakeLock()
+    }
+
+    /** Instant wake when the user presses Power to turn the bike computer screen back on. */
+    fun wakeFromStandby() {
+        if (isRecording) return
+        gps.start()
+        barometer.start()
+        reconnectSavedSensors()
+        handler.removeCallbacks(tickRunnable)
+        handler.post(tickRunnable)
+    }
+
+    fun reloadProfileCache() {
+        cachedProfile = store.loadProfile()
+    }
+
+    fun startRide(workout: SyncedWorkout?, course: com.formendurance.headunit.model.SyncedCourse? = null) {
+        cachedProfile = store.loadProfile()
+        val profile = cachedProfile
+        analytics.configure(ftp = profile.ftpWatts)
+        analytics.reset()
+        climbProEngine.loadFreerideLibrary(store.loadCourses())
+        climbProEngine.loadCourse(course)
+        turnCueEngine.loadCourse(course?.profile ?: emptyList())
+        fuelEngine.reset()
+        activeFuelMsg = null
+        activeTurnText = null
+        crashDetected = false
+        crashDetector.start()
+        activeCourseCoords = course?.profile?.mapNotNull { p ->
+            if (p.lat != null && p.lon != null) Pair(p.lat, p.lon) else null
+        } ?: emptyList()
+        lastClimbPro = null
+
+        isRecording = true
+        isPaused = false
+        startedAtMs = System.currentTimeMillis()
+        pauseStartMs = null
+        movingSec = 0
+        distanceM = 0.0
+        speedMps = 0.0
+        maxSpeedMps = 0.0
+        gradeRefDistM = 0.0
+        gradeRefAltM = barometer.currentAltitudeM
+        currentGradePct = null
+
+        power3sWindow.clear()
+        power30sWindow.clear()
+        npFourthSum = 0.0; npSampleCount = 0
+        powerSum = 0L; powerCount = 0; maxPower = 0; workJoules = 0L
+        hrSum = 0L; hrCount = 0; maxHr = 0
+        cadSum = 0L; cadCount = 0; maxCad = 0
+
+        records.clear()
+        trackPreview.clear()
+        pauses.clear()
+        laps.clear()
+        barometer.resetTotals()
+
+        lapStartMs = startedAtMs
+        lapStartRecordIdx = 0
+        lapStartDistM = 0.0
+        lapStartAscentM = 0.0
+        lapStartDescentM = 0.0
+
+        activeWorkoutName = workout?.name
+        activeIntervals = workout?.flatten(profile.ftpWatts) ?: emptyList()
+        workoutElapsedSec = 0
+        lastStepIndex = 0
+        hadRadarThreat = false
+
+        acquireWakeLock()
+        audioCues.intervalStartWork()
+        emitSnapshot()
+    }
+
+    fun togglePause() {
+        if (!isRecording) return
+        val now = System.currentTimeMillis()
+        if (!isPaused) {
+            isPaused = true
+            pauseStartMs = now
+        } else {
+            isPaused = false
+            pauseStartMs?.let { pauses += RidePause(it, now) }
+            pauseStartMs = null
+        }
+        emitSnapshot()
+    }
+
+    fun markManualLap() {
+        if (!isRecording) return
+        closeCurrentLap(System.currentTimeMillis(), trigger = 0)
+        audioCues.lapMarked()
+        emitSnapshot()
+    }
+
+    fun dismissAlerts() {
+        fuelEngine.dismiss()
+        activeFuelMsg = null
+        crashDetected = false
+        crashCountdownSec = 0
+        crashSosDispatched = false
+        crashDetector.cancelAlert()
+        emitSnapshot()
+    }
+
+    fun finishAndSaveRide(): String? {
+        crashDetector.stop()
+        if (!isRecording) return null
+        val endMs = System.currentTimeMillis()
+        pauseStartMs?.let { pauses += RidePause(it, endMs) }
+        pauseStartMs = null
+
+        closeCurrentLap(endMs, trigger = 7)
+
+        val profile = store.loadProfile()
+        val elapsedSec = ((endMs - startedAtMs) / 1000.0).coerceAtLeast(1.0)
+        val movSec = movingSec.toDouble().coerceAtLeast(1.0)
+        val avgPower = if (powerCount > 0) (powerSum / powerCount).toInt() else null
+        val np = computeNormalizedPower()
+        val ifVal = if (np != null && profile.ftpWatts > 0) np.toDouble() / profile.ftpWatts else null
+        val tss = if (np != null && ifVal != null && profile.ftpWatts > 0) {
+            (movSec * np * ifVal) / (profile.ftpWatts * 36.0)
+        } else null
+
+        val totals = RideTotals(
+            elapsedSec = elapsedSec,
+            movingSec = movSec,
+            distanceM = distanceM,
+            avgSpeedMps = distanceM / movSec,
+            maxSpeedMps = maxSpeedMps.takeIf { it > 0.0 },
+            avgHr = if (hrCount > 0) (hrSum / hrCount).toInt() else null,
+            maxHr = maxHr.takeIf { it > 0 },
+            avgCadence = if (cadCount > 0) (cadSum / cadCount).toInt() else null,
+            maxCadence = maxCad.takeIf { it > 0 },
+            ascentM = barometer.totalAscentM,
+            descentM = barometer.totalDescentM,
+            avgPower = avgPower,
+            maxPower = maxPower.takeIf { it > 0 },
+            normalizedPower = np,
+            intensityFactor = ifVal,
+            trainingStress = tss,
+            workJoules = workJoules.takeIf { it > 0L }
+        )
+
+        val finished = FinishedRide(
+            startedAtMs = startedAtMs,
+            endedAtMs = endMs,
+            ftpWatts = profile.ftpWatts,
+            records = records.toList(),
+            pauses = pauses.toList(),
+            laps = laps.toList(),
+            totals = totals
+        )
+
+        val utcOffsetMin = TimeZone.getDefault().getOffset(startedAtMs) / 60_000
+        val fitBytes = FitWriter.encode(finished, utcOffsetMin, "FormHeadUnit")
+        val rideId = "ride_${startedAtMs}"
+        store.savePendingFit(rideId, fitBytes)
+        store.addRideHistoryEntry(
+            org.json.JSONObject().apply {
+                put("id", rideId)
+                put("startedAtMs", startedAtMs)
+                put("name", activeWorkoutName ?: "Ride")
+                put("distanceKm", distanceM / 1000.0)
+                put("movingSec", movingSec)
+                put("ascentM", barometer.totalAscentM.toInt())
+                if (avgPower != null) put("avgPower", avgPower)
+                if (np != null) put("np", np)
+                if (tss != null) put("tss", tss.toInt())
+            }
+        )
+
+        isRecording = false
+        isPaused = false
+        activeWorkoutName = null
+        activeIntervals = emptyList()
+        releaseWakeLock()
+        emitSnapshot()
+        return rideId
+    }
+
+    private fun onGpsFix(loc: Location) {
+        if (loc.hasAltitude() && loc.accuracy <= 15f) {
+            barometer.calibrateFromGps(loc.altitude)
+        }
+        val prev = lastGpsLoc
+        lastGpsLoc = loc
+        speedMps = if (loc.hasSpeed()) loc.speed.toDouble() else 0.0
+
+        if (isRecording && !isPaused && !analytics.autoPaused && prev != null) {
+            val d = prev.distanceTo(loc).toDouble()
+            if (d in 0.5..60.0) {
+                distanceM += d
+                if (speedMps > maxSpeedMps) maxSpeedMps = speedMps
+
+                // Keep a lightweight downsampled breadcrumb list (1 point every ~20m)
+                if (trackPreview.isEmpty() || d >= 10.0) {
+                    trackPreview += Pair(loc.latitude, loc.longitude)
+                    if (trackPreview.size > 1200) trackPreview.removeAt(0)
+                }
+
+                val alt = barometer.currentAltitudeM ?: if (loc.hasAltitude()) loc.altitude else null
+                if (alt != null) {
+                    val refAlt = gradeRefAltM
+                    if (refAlt == null) {
+                        gradeRefAltM = alt
+                        gradeRefDistM = distanceM
+                    } else if (distanceM - gradeRefDistM >= 25.0) {
+                        val grade = ((alt - refAlt) / (distanceM - gradeRefDistM)) * 100.0
+                        currentGradePct = grade.coerceIn(-25.0, 25.0)
+                        gradeRefAltM = alt
+                        gradeRefDistM = distanceM
+                    }
+                }
+            }
+        }
+    }
+
+    private fun tick1Hz() {
+        djiRemote.tickOneSecond()
+
+        // Crash SOS 30-second countdown (fires emergency contact call/SMS via form-mobile if not cancelled)
+        if (crashDetected && !crashSosDispatched) {
+            if (crashCountdownSec > 0) {
+                crashCountdownSec--
+                if (crashCountdownSec in 1..5) audioCues.radarAlert(true)
+            }
+            if (crashCountdownSec == 0) {
+                crashSosDispatched = true
+                val loc = gps.lastLocation
+                onCrashSosFire?.invoke(loc?.latitude, loc?.longitude)
+            }
+        }
+
+        val pwr = bleSensors.activePower()
+        val hr = bleSensors.activeHeartRate()
+        val cad = bleSensors.activeCadence()
+        val radar = bleSensors.activeRadarTargets()
+
+        // Radar audio alerts
+        if (isRecording) {
+            val hasThreat = radar.isNotEmpty()
+            if (hasThreat && !hadRadarThreat) {
+                audioCues.radarAlert(radar.any { it.threatLevel >= 2 })
+            } else if (!hasThreat && hadRadarThreat) {
+                audioCues.radarClear()
+            }
+            hadRadarThreat = hasThreat
+        }
+
+        if (pwr != null) {
+            power3sWindow.addLast(pwr)
+            if (power3sWindow.size > 3) power3sWindow.removeFirst()
+        }
+
+        val isAutoPaused = if (isRecording && !isPaused) {
+            analytics.updateAutoPause(speedMps, pwr, gps.isLocked)
+        } else false
+
+        if (isRecording && !isPaused && !isAutoPaused) {
+            movingSec++
+            if (activeIntervals.isNotEmpty()) {
+                workoutElapsedSec++
+                val wp = buildWorkoutProgress()
+                if (wp != null && !wp.finished) {
+                    if (wp.stepRemainingSec in 1..3) audioCues.intervalCountdown()
+                    if (wp.currentIndex != lastStepIndex) {
+                        lastStepIndex = wp.currentIndex
+                        val phase = wp.current?.phase?.lowercase() ?: ""
+                        if (phase == "recovery" || phase == "cooldown" || phase == "rest") {
+                            audioCues.intervalStartRecovery()
+                        } else {
+                            audioCues.intervalStartWork()
+                        }
+                    }
+                }
+            }
+
+            val loc = gps.lastLocation
+            val alt = barometer.currentAltitudeM ?: loc?.takeIf { it.hasAltitude() }?.altitude
+            analytics.tick1Hz(pwr, alt, currentGradePct)
+            lastClimbPro = climbProEngine.updatePosition(loc?.latitude, loc?.longitude, distanceM)
+
+            // Eat / Drink fueling reminder
+            val prevFuel = activeFuelMsg
+            val fuel = fuelEngine.tick(movingSec, (workJoules / 1000L).toInt())
+            activeFuelMsg = fuel?.message
+            if (activeFuelMsg != null && prevFuel == null) audioCues.fuelReminder()
+
+            // Offline Turn-by-Turn GPX cues
+            val (turn, isNewTurn) = turnCueEngine.check(climbProEngine.lastCourseDistanceM)
+            activeTurnText = turn?.let { "${it.direction} IN ${it.distanceAwayM} m" }
+            if (isNewTurn) audioCues.turnAlert()
+
+            if (pwr != null) {
+                powerSum += pwr; powerCount++
+                if (pwr > maxPower) maxPower = pwr
+                workJoules += pwr.toLong()
+
+                power30sWindow.addLast(pwr)
+                if (power30sWindow.size > 30) power30sWindow.removeFirst()
+                if (power30sWindow.size == 30) {
+                    val avg30 = power30sWindow.average()
+                    npFourthSum += avg30.pow(4.0)
+                    npSampleCount++
+                }
+            }
+            if (hr != null) { hrSum += hr; hrCount++; if (hr > maxHr) maxHr = hr }
+            if (cad != null) { cadSum += cad; cadCount++; if (cad > maxCad) maxCad = cad }
+
+            records += RideRecord(
+                tMs = System.currentTimeMillis(),
+                lat = loc?.latitude,
+                lon = loc?.longitude,
+                distanceM = distanceM,
+                speedMps = speedMps,
+                altitudeM = alt,
+                gradePercent = currentGradePct,
+                heartRateBpm = hr,
+                cadenceRpm = cad,
+                powerWatts = pwr,
+                leftPercent = bleSensors.leftBalancePct
+            )
+        }
+        emitSnapshot()
+    }
+
+    private fun closeCurrentLap(endMs: Long, trigger: Int) {
+        val slice = if (lapStartRecordIdx < records.size) records.subList(lapStartRecordIdx, records.size) else emptyList()
+        val pwrs = slice.mapNotNull { it.powerWatts }
+        val hrs = slice.mapNotNull { it.heartRateBpm }
+        val cads = slice.mapNotNull { it.cadenceRpm }
+        val spds = slice.mapNotNull { it.speedMps }
+        val lapDist = (distanceM - lapStartDistM).coerceAtLeast(0.0)
+        val lapMov = slice.size.toDouble().coerceAtLeast(1.0)
+
+        laps += RideLap(
+            startMs = lapStartMs, endMs = endMs,
+            startLat = slice.firstOrNull { it.lat != null }?.lat,
+            startLon = slice.firstOrNull { it.lon != null }?.lon,
+            endLat = slice.lastOrNull { it.lat != null }?.lat,
+            endLon = slice.lastOrNull { it.lon != null }?.lon,
+            elapsedSec = ((endMs - lapStartMs) / 1000.0).coerceAtLeast(1.0),
+            movingSec = lapMov, distanceM = lapDist,
+            avgSpeedMps = lapDist / lapMov, maxSpeedMps = spds.maxOrNull(),
+            avgHr = if (hrs.isNotEmpty()) hrs.average().toInt() else null, maxHr = hrs.maxOrNull(),
+            avgCadence = if (cads.isNotEmpty()) cads.average().toInt() else null, maxCadence = cads.maxOrNull(),
+            ascentM = (barometer.totalAscentM - lapStartAscentM).coerceAtLeast(0.0),
+            descentM = (barometer.totalDescentM - lapStartDescentM).coerceAtLeast(0.0),
+            avgPower = if (pwrs.isNotEmpty()) pwrs.average().toInt() else null,
+            maxPower = pwrs.maxOrNull(),
+            normalizedPower = if (pwrs.isNotEmpty()) pwrs.average().toInt() else null,
+            workJoules = if (pwrs.isNotEmpty()) pwrs.sum().toLong() else null,
+            trigger = trigger
+        )
+        lapStartMs = endMs; lapStartRecordIdx = records.size
+        lapStartDistM = distanceM
+        lapStartAscentM = barometer.totalAscentM
+        lapStartDescentM = barometer.totalDescentM
+    }
+
+    private fun computeNormalizedPower(): Int? =
+        if (npSampleCount == 0) null else (npFourthSum / npSampleCount).pow(0.25).toInt()
+
+    private fun buildWorkoutProgress(): WorkoutProgress? {
+        val name = activeWorkoutName ?: return null
+        if (activeIntervals.isEmpty()) return null
+        val totalDur = activeIntervals.sumOf { it.durationSec }
+        var acc = 0
+        for (i in activeIntervals.indices) {
+            val d = activeIntervals[i].durationSec
+            if (workoutElapsedSec < acc + d) {
+                val stepElapsed = workoutElapsedSec - acc
+                return WorkoutProgress(name, activeIntervals, i, stepElapsed, d - stepElapsed, workoutElapsedSec, totalDur, false)
+            }
+            acc += d
+        }
+        return WorkoutProgress(name, activeIntervals, activeIntervals.lastIndex, 0, 0, totalDur, totalDur, true)
+    }
+
+    private fun readBatteryPercent(): Int {
+        val now = System.currentTimeMillis()
+        if (now - lastBatteryReadMs < 30_000L) return cachedBatteryPct
+        lastBatteryReadMs = now
+        val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return cachedBatteryPct
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, cachedBatteryPct)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+        cachedBatteryPct = (level * 100) / scale
+        return cachedBatteryPct
+    }
+
+    private fun emitSnapshot() {
+        val profile = cachedProfile
+        val p3 = if (power3sWindow.isNotEmpty()) power3sWindow.average().toInt() else null
+        val np = computeNormalizedPower()
+        val ifVal = if (np != null && profile.ftpWatts > 0) np.toDouble() / profile.ftpWatts else null
+        val tssVal = if (np != null && ifVal != null && movingSec > 0) (movingSec * np * ifVal) / (profile.ftpWatts * 36.0) else null
+
+        onSnapshot?.invoke(
+            LiveRideSnapshot(
+                isRecording = isRecording,
+                isPaused = isPaused,
+                autoPaused = analytics.autoPaused,
+                movingSec = movingSec,
+                elapsedSec = if (isRecording) ((System.currentTimeMillis() - startedAtMs) / 1000L).toInt() else 0,
+                distanceM = distanceM,
+                speedKmh = speedMps * 3.6,
+                powerWatts = bleSensors.activePower(),
+                power3sWatts = p3,
+                avgPowerWatts = if (powerCount > 0) (powerSum / powerCount).toInt() else null,
+                normalizedPowerWatts = np,
+                intensityFactor = ifVal,
+                tss = tssVal,
+                workKj = (workJoules / 1000L).toInt(),
+                wBalPercent = analytics.wBalPercent,
+                wPerKg = analytics.wattsPerKg(p3),
+                heartRateBpm = bleSensors.activeHeartRate(),
+                cadenceRpm = bleSensors.activeCadence(),
+                altitudeM = barometer.currentAltitudeM ?: gps.lastLocation?.takeIf { it.hasAltitude() }?.altitude,
+                gradePercent = currentGradePct,
+                ascentM = barometer.totalAscentM,
+                isClimbing = analytics.isClimbing,
+                climbAscentM = analytics.climbAscentM,
+                liveVamMph = analytics.liveVamMph,
+                lapCount = laps.size + 1,
+                gpsLocked = gps.isLocked,
+                hrConnected = bleSensors.isHrConnected,
+                powerConnected = bleSensors.isPowerConnected,
+                radarConnected = bleSensors.isRadarConnected,
+                radarTargets = bleSensors.activeRadarTargets(),
+                djiState = djiRemote.state,
+                workoutProgress = buildWorkoutProgress(),
+                climbPro = lastClimbPro,
+                fuelAlertMessage = activeFuelMsg,
+                upcomingTurnText = activeTurnText,
+                crashDetected = crashDetected,
+                crashCountdownSec = crashCountdownSec,
+                crashSosDispatched = crashSosDispatched,
+                courseTrack = activeCourseCoords,
+                powerSparkline = analytics.getPowerSparkline(),
+                trackPreview = trackPreview.toList(),
+                batteryPercent = readBatteryPercent()
+            )
+        )
+    }
+
+    private fun startForegroundNotification() {
+        val channelId = "form_headunit_ride"
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(channelId, "Ride Recording", NotificationManager.IMPORTANCE_LOW))
+        val notif = Notification.Builder(this, channelId)
+            .setContentTitle("Form Head Unit")
+            .setContentText("Sensors active")
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .build()
+        startForeground(1, notif)
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "form:headunit_ride").apply {
+            acquire(16 * 60 * 60 * 1000L)
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        wakeLock = null
+    }
+}
