@@ -85,6 +85,13 @@ class BleCompanionServer(
         val UUID_STATUS_READ: UUID = UUID.fromString("f04e0004-7e5c-4b9a-9f12-100000000001")
         val UUID_CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
+        /** Bluetooth SIG "no company" id, used for the unit id in the scan response. */
+        private const val MANUFACTURER_ID = 0xFFFF
+        /** "Fm": marks a Form unit's id in the manufacturer data. */
+        private val ADV_MAGIC = byteArrayOf(0x46, 0x6D)
+        private const val UNIT_PREFS = "form_unit_identity"
+        private const val KEY_UNIT_ID = "unitId"
+
         const val FRAME_START: Byte = 0x01
         const val FRAME_CHUNK: Byte = 0x02
         const val FRAME_END: Byte = 0x03
@@ -168,6 +175,17 @@ class BleCompanionServer(
     private val linkedDevice: BluetoothDevice? get() = link.deviceOrNull
     /** The phone, only once it is allowed. Live data and commands never go to anyone else. */
     private val connectedPhone: BluetoothDevice? get() = (link as? PhoneLink.Trusted)?.device
+
+    /** Six random bytes made once per install: how a phone recognises this unit among others. */
+    private val unitIdBytes: ByteArray by lazy {
+        val prefs = context.applicationContext.getSharedPreferences(UNIT_PREFS, Context.MODE_PRIVATE)
+        val saved = prefs.getString(KEY_UNIT_ID, null)?.takeIf { it.matches(Regex("[0-9a-f]{12}")) }
+        val hex = saved ?: ByteArray(6).also { java.security.SecureRandom().nextBytes(it) }
+            .joinToString("") { "%02x".format(it) }
+            .also { prefs.edit().putString(KEY_UNIT_ID, it).apply() }
+        ByteArray(6) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+    }
+    private val unitId: String get() = unitIdBytes.joinToString("") { "%02x".format(it) }
     /** MTU per peer address; sensors negotiate theirs through the same callback as the phone. */
     private val mtuByAddress = ConcurrentHashMap<String, Int>()
     private val phoneMtu: Int
@@ -433,6 +451,19 @@ class BleCompanionServer(
 
             is LinkEvent.Reset -> endLink()
         }
+        // While the rider's phone is linked nothing else needs to find this unit, so it stops
+        // advertising, and starts again the moment the phone goes.
+        val trustedNow = link is PhoneLink.Trusted
+        if (trustedNow != (before is PhoneLink.Trusted)) {
+            handler.post {
+                if (trustedNow) {
+                    stopAdvertising()
+                    onPhoneLinked?.invoke()
+                } else if (gattServer != null) {
+                    startAdvertising()
+                }
+            }
+        }
     }
 
     /** Leaves the link empty; closes whatever the previous phone had open. Only [transition] calls it. */
@@ -518,6 +549,34 @@ class BleCompanionServer(
      * Sends a Live Track lifecycle or 5-second telemetry packet to form-mobile for /api/v1/live relay.
      * Returns false when no phone is linked, so callers (the crash SOS) know nothing was sent.
      */
+    /**
+     * Tells the linked phone a ride was just saved, so it can fetch it straight away. Call it
+     * after the ride's file is on disk. Nothing happens when no phone is linked: the phone
+     * picks the ride up from the pending count the next time it connects.
+     */
+    /**
+     * Asks the linked phone whether a trainer ride is open on the web. The phone has the
+     * sign-in; it answers with TRAINER_LINK (the remote opens) or TRAINER_NONE. False when no
+     * phone is linked, so the caller can say so instead of waiting.
+     */
+    fun requestTrainerLookup(): Boolean {
+        val dev = connectedPhone ?: return false
+        sendEvent(dev, JSONObject().put("type", "TRAINER_LOOKUP"))
+        return true
+    }
+
+    /** The phone said no trainer ride is open on the web. */
+    @Volatile var onTrainerNone: (() -> Unit)? = null
+
+    /** The rider's phone just linked (or re-linked) and may be asked things. */
+    @Volatile var onPhoneLinked: (() -> Unit)? = null
+
+    fun notifyRideSaved(): Boolean {
+        val dev = connectedPhone ?: return false
+        sendEvent(dev, JSONObject().put("type", "RIDE_SAVED").put("pendingRides", store.listPendingFits().size))
+        return true
+    }
+
     fun sendLiveTrackEvent(event: JSONObject): Boolean {
         val dev = connectedPhone ?: return false
         sendEvent(dev, event)
@@ -533,16 +592,19 @@ class BleCompanionServer(
     }
 
     private fun startAdvertising() {
+        if (link is PhoneLink.Trusted) return
         val adv = adapter?.bluetoothLeAdvertiser ?: run {
             onStatusChanged("No BLE Adv")
             return
         }
         stopAdvertising()
         val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+            // About once a second at medium power: the phone's short scan still finds it within
+            // a couple of seconds, and the radio sleeps four times as long as at "balanced".
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
             .setConnectable(true)
             .setTimeout(0)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
             .build()
         // Keep primary advertisement <= 31 bytes (flags 3B + 128-bit UUID 18B = 21B).
         // Including device name in primary data causes ADVERTISE_FAILED_DATA_TOO_LARGE (err 1) on Android!
@@ -550,8 +612,11 @@ class BleCompanionServer(
             .setIncludeDeviceName(false)
             .addServiceUuid(ParcelUuid(UUID_SERVICE))
             .build()
+        // The phone finds *this* unit by its fixed id: the Bluetooth address itself changes every
+        // few minutes (Android's address privacy), so it cannot be remembered.
         val scanResponse = AdvertiseData.Builder()
-            .setIncludeDeviceName(true)
+            .setIncludeDeviceName(false)
+            .addManufacturerData(MANUFACTURER_ID, ADV_MAGIC + unitIdBytes)
             .build()
         val cb = object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
@@ -619,6 +684,9 @@ class BleCompanionServer(
                 val wifi = WifiController.getStatus(context)
                 val json = JSONObject().apply {
                     put("pendingRides", store.listPendingFits().size)
+                    put("unitId", unitId)
+                    // The phone leaves a riding unit alone and syncs when the ride is saved.
+                    put("riding", isRideInProgress())
                     put("version", appVersion)
                     put("wifi", wifi.hasInternet)
                     put("wifiOn", wifi.enabled)
@@ -992,6 +1060,11 @@ class BleCompanionServer(
                         onFinished = { ok -> if (!ok) WifiController.consumeAutoOffAfterOta(context) }
                     )
                 }.start()
+            }
+            cmd == "TRAINER_NONE" -> {
+                // The answer to TRAINER_LOOKUP when no trainer ride is open on the web.
+                sendResp(device, JSONObject().put("ok", true))
+                handler.post { onTrainerNone?.invoke() }
             }
             cmd.startsWith("TRAINER_LINK:") -> {
                 // Format: TRAINER_LINK:<origin>|<code>|<secret>

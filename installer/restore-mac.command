@@ -71,6 +71,21 @@ fi
 "$ADB_BIN" shell settings put global transition_animation_scale 1
 "$ADB_BIN" shell settings put global animator_duration_scale 1
 "$ADB_BIN" shell settings put system screen_off_timeout 30000
+# Undo the idle-battery settings (same list as install-mac.command and device/PowerPolicy.kt).
+for kv in \
+  global:automatic_power_save_mode global:low_power_trigger_level global:battery_saver_constants \
+  global:wifi_scan_always_enabled global:ble_scan_always_enabled global:wifi_wakeup_enabled \
+  global:network_recommendations_enabled global:mobile_data_always_on \
+  global:adaptive_battery_management_enabled \
+  secure:doze_enabled secure:doze_pulse_on_pick_up secure:doze_pulse_on_double_tap \
+  secure:doze_tap_gesture secure:doze_wake_screen_gesture secure:wake_gesture_enabled \
+  secure:screensaver_enabled secure:camera_double_tap_power_gesture_disabled \
+  system:peak_refresh_rate system:min_refresh_rate \
+  system:haptic_feedback_enabled system:sound_effects_enabled; do
+  "$ADB_BIN" shell settings delete "${kv%%:*}" "${kv#*:}" >/dev/null 2>&1 || true
+done
+"$ADB_BIN" shell settings put secure location_mode 3 >/dev/null 2>&1 || true
+"$ADB_BIN" shell svc nfc enable >/dev/null 2>&1 || true
 "$ADB_BIN" shell cmd uimode night auto >/dev/null 2>&1 || true
 "$ADB_BIN" shell settings delete secure doze_always_on >/dev/null 2>&1 || true
 "$ADB_BIN" shell locksettings set-disabled false >/dev/null 2>&1 || true
@@ -89,6 +104,15 @@ BLOAT_PKGS=(
   com.android.vending com.google.android.gms com.google.android.gsf
   com.samsung.android.bixby.agent com.samsung.android.app.spage
   com.samsung.android.messaging com.samsung.android.dialer com.sec.android.app.sbrowser
+  com.google.android.as com.google.android.partnersetup com.google.android.onetimeinitializer
+  com.google.android.feedback com.google.android.syncadapters.contacts
+  com.google.android.syncadapters.calendar com.google.android.printservice.recommendation
+  com.google.android.apps.customization.pixel
+  com.samsung.android.game.gos com.samsung.android.game.gametools com.samsung.android.game.gamehome
+  com.samsung.android.app.cocktailbarservice com.samsung.android.scloud
+  com.samsung.android.bixby.service com.samsung.android.bixby.wakeup
+  com.samsung.android.visionintelligence com.samsung.android.app.aodservice
+  com.samsung.android.rubin.app
 )
 for p in "${BLOAT_PKGS[@]}"; do
   "$ADB_BIN" shell pm enable "$p" >/dev/null 2>&1 || true

@@ -19,6 +19,7 @@ import com.formendurance.headunit.audio.AudioCueEngine
 import com.formendurance.headunit.fit.FitWriter
 import com.formendurance.headunit.model.AthleteProfile
 import com.formendurance.headunit.model.CrashAlert
+import com.formendurance.headunit.model.DjiCameraState
 import com.formendurance.headunit.model.FinishedRide
 import com.formendurance.headunit.model.FlatInterval
 import com.formendurance.headunit.model.LiveLapItem
@@ -94,7 +95,7 @@ class RideRecorderService : Service() {
         /** Timer running: samples are being recorded. */
         object Moving : RideState()
         /** Timer stopped since [sinceMs]. An AUTO stop is re-derived every tick; a MANUAL one is the rider's Pause. */
-        data class Stopped(val reason: StopReason, val sinceMs: Long) : RideState()
+        data class Stopped(val reason: StopReason, val sinceMs: Long, val reasonSinceMs: Long = sinceMs) : RideState()
         /**
          * The post-ride summary was opened at [atMs]. The timer is stopped there so that what the
          * rider reads on the summary is exactly what gets saved, even if they take a minute.
@@ -126,8 +127,10 @@ class RideRecorderService : Service() {
                 if (stoppedSince != null) addPause(stoppedSince, nowMs)
                 RideState.Moving
             }
-            // Auto to manual (or back) is one continuous stop, not two.
-            stoppedSince != null -> RideState.Stopped(reason, stoppedSince)
+            // Auto to manual (or back) is one continuous stop, not two. [reasonSinceMs] restarts at the
+            // switch, so a rider who pauses after a long auto-pause is not treated as paused for long.
+            stoppedSince != null ->
+                RideState.Stopped(reason, stoppedSince, if (cur is RideState.Stopped && cur.reason == reason) cur.reasonSinceMs else nowMs)
             else -> RideState.Stopped(reason, nowMs)
         }
     }
@@ -145,6 +148,23 @@ class RideRecorderService : Service() {
     /** Whether GPS, barometer, BLE links and the 1 Hz loop are running or parked for deep sleep. */
     private enum class SensorPower { AWAKE, STANDBY }
     private var sensorPower = SensorPower.AWAKE
+
+    /**
+     * Whether the first GPS and barometer start after a wake or service start may happen yet.
+     * It is held for [SENSOR_WAKE_DELAY_MS] so a glance at the screen does not start a satellite
+     * search; a ride opens it at once.
+     */
+    private enum class SensorGate { HELD, OPEN }
+    private var sensorGate = SensorGate.HELD
+    private val openGateRunnable = Runnable {
+        sensorGate = SensorGate.OPEN
+        syncLocationSensors()
+    }
+
+    /** Whether the wall clock still needs setting from GPS since the last wake (see [onGpsFix]). */
+    private enum class ClockSync { PENDING, DONE }
+    private var clockSync = ClockSync.PENDING
+    private var nextClockTryMs = 0L
 
     private var activeRideSubtype: String = "road"
     private var startedAtMs = 0L
@@ -184,6 +204,10 @@ class RideRecorderService : Service() {
 
     private val records = mutableListOf<RideRecord>()
     private val trackPreview = mutableListOf<Pair<Double, Double>>()
+    /** Bumped whenever [trackPreview] changes, so the snapshot copy is made only when it has. */
+    private var trackPreviewVersion = 0
+    private var trackPreviewCopy: List<Pair<Double, Double>> = emptyList()
+    private var trackPreviewCopyVersion = 0
     private val pauses = mutableListOf<RidePause>()
     private val laps = mutableListOf<RideLap>()
     private var lapStartMs = 0L
@@ -191,6 +215,8 @@ class RideRecorderService : Service() {
     private var lapStartDistM = 0.0
     private var lapStartAscentM = 0.0
     private var lapStartDescentM = 0.0
+    /** Running totals of the lap in progress, updated once per recorded second (see [buildLiveLap]). */
+    private val lapStats = LapStats()
 
     // Structured workout + cue state
     private var activeWorkoutName: String? = null
@@ -198,6 +224,7 @@ class RideRecorderService : Service() {
     private var workoutElapsedSec = 0
     private var lastStepIndex = -1
     private var hadRadarThreat = false
+    private val workoutMemo = WorkoutProgressMemo()
     private var cachedProfile = com.formendurance.headunit.model.AthleteProfile()
     private var cachedBatteryPct = 100
     private var lastBatteryReadMs = 0L
@@ -210,11 +237,15 @@ class RideRecorderService : Service() {
         override fun run() {
             tick1Hz()
             val now = SystemClock.uptimeMillis()
-            nextTickAtMs += 1_000L
-            if (nextTickAtMs <= now) nextTickAtMs = now + 1_000L // fell behind: resume, do not burst
+            val period = tickPeriodMs
+            nextTickAtMs += period
+            if (nextTickAtMs <= now) nextTickAtMs = now + period // fell behind: resume, do not burst
             handler.postAtTime(this, nextTickAtMs)
         }
     }
+
+    /** One second while a ride exists; with nothing recorded there is nothing to count, so every 2 s. */
+    private val tickPeriodMs: Long get() = if (isRecording) 1_000L else IDLE_TICK_MS
 
     private fun startTicking() {
         handler.removeCallbacks(tickRunnable)
@@ -224,6 +255,7 @@ class RideRecorderService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        com.formendurance.headunit.device.PowerPolicy.apply(this)
         store = LocalStore(this)
         journal = RideJournal(this)
         // A failure here (for example a full disk) must not take the service down at every
@@ -236,12 +268,13 @@ class RideRecorderService : Service() {
         configureAnalytics(cachedProfile)
         audioCues = AudioCueEngine(this)
         bleSensors = BleSensorManager(this)
-        djiRemote = DjiActionRemote(this) { emitSnapshot() }
+        djiRemote = DjiActionRemote(this) { onDjiStateChanged(it) }
         barometer = BarometerTracker(this)
         gps = GpsTracker(this) { loc -> onGpsFix(loc) }
         crashDetector = com.formendurance.headunit.sensors.CrashDetector(
             context = this,
-            speedMps = { if (gps.hasFreshFix(3_000L)) speedMps else null }
+            // GPS switched off on purpose during a long pause counts as stopped, not as "no signal".
+            speedMps = { if (gps.hasFreshFix(3_000L)) speedMps else if (!gpsNeededNow()) 0.0 else null }
         ) {
             if (isRecording && crash == CrashAlert.None) {
                 crash = CrashAlert.Countdown(secondsLeft = 30)
@@ -251,8 +284,8 @@ class RideRecorderService : Service() {
         }
 
         startForegroundNotification()
-        gps.start()
-        barometer.start()
+        // Nothing is riding yet, so the satellite search waits a few seconds (see [SensorGate]).
+        holdSensorGate()
         reconnectSavedSensors()
         startTicking()
     }
@@ -298,10 +331,13 @@ class RideRecorderService : Service() {
         flushJournal(force = true)
         journal.flushSync()
         handler.removeCallbacks(tickRunnable)
+        handler.removeCallbacks(openGateRunnable)
+        crashDetector.stop()
         gps.stop()
         barometer.stop()
         bleSensors.disconnectAll()
         djiRemote.disconnect()
+        handler.removeCallbacks(djiEmitRunnable)
         audioCues.release()
         releaseWakeLock()
         super.onDestroy()
@@ -363,10 +399,13 @@ class RideRecorderService : Service() {
         if (isRecording || visibleUis.isNotEmpty() || sensorPower == SensorPower.STANDBY) return
         sensorPower = SensorPower.STANDBY
         handler.removeCallbacks(tickRunnable)
+        handler.removeCallbacks(openGateRunnable)
         gps.stop()
         barometer.stop()
         bleSensors.disconnectAll()
         djiRemote.disconnect()
+        handler.removeCallbacks(djiEmitRunnable)
+        audioCues.releaseIdle()
         releaseWakeLock()
     }
 
@@ -396,10 +435,57 @@ class RideRecorderService : Service() {
         // re-pair the camera link every time the activity came back to the foreground.
         if (sensorPower == SensorPower.AWAKE) return
         sensorPower = SensorPower.AWAKE
-        gps.start()
-        barometer.start()
+        // Satellites and the barometer wait a few seconds: the screen is often woken just to look.
+        // Saved sensors and the camera start at once, as the rider expects them to show up.
+        holdSensorGate()
+        clockSync = ClockSync.PENDING
         reconnectSavedSensors()
+        djiRemote.resumeRetries()
         startTicking()
+    }
+
+    private fun holdSensorGate() {
+        sensorGate = SensorGate.HELD
+        handler.removeCallbacks(openGateRunnable)
+        handler.postDelayed(openGateRunnable, SENSOR_WAKE_DELAY_MS)
+    }
+
+    /** Opens the gate now, for a ride. */
+    private fun openSensorGate() {
+        handler.removeCallbacks(openGateRunnable)
+        sensorGate = SensorGate.OPEN
+    }
+
+    /**
+     * Whether the GPS receiver should be running right now. Idle, any ride that is moving, and an
+     * auto-pause all need it (auto-pause has to see the rider move again). It is off for indoor
+     * rides, and for a manual pause or the summary screen once they have lasted
+     * [GPS_PAUSE_OFF_MS], and starts again the moment the ride carries on.
+     */
+    private fun gpsNeededNow(): Boolean {
+        val now = System.currentTimeMillis()
+        val indoor = activeRideSubtype == RideSubtype.INDOOR.key
+        return when (val r = ride) {
+            is RideState.Idle -> true
+            is RideState.Moving -> !indoor
+            is RideState.Stopped -> !indoor && (r.reason == StopReason.AUTO || now - r.reasonSinceMs <= GPS_PAUSE_OFF_MS)
+            is RideState.Finishing -> !indoor && now - r.atMs <= GPS_PAUSE_OFF_MS
+        }
+    }
+
+    /** Brings GPS and barometer in line with [sensorPower], [sensorGate] and the ride state. Cheap; safe to call often. */
+    private fun syncLocationSensors() {
+        val open = sensorPower == SensorPower.AWAKE && sensorGate == SensorGate.OPEN
+        if (open != barometer.isRunning) {
+            if (open) barometer.start() else barometer.stop()
+        }
+        val wantGps = open && gpsNeededNow()
+        // A start that failed (no permission yet) is retried on every call.
+        if (wantGps) {
+            if (!gps.isListening) gps.start()
+        } else if (gps.isListening) {
+            gps.stop()
+        }
     }
 
     /** Where the rider is, if there is a GPS fix from the last few seconds. */
@@ -473,9 +559,15 @@ class RideRecorderService : Service() {
         fuelEngine.reset()
         activeFuelMsg = null
         crash = CrashAlert.None
-        crashDetector.start()
+        // Indoors there is no road to crash on and no satellites to see: skip both.
+        val indoor = activeRideSubtype == RideSubtype.INDOOR.key
+        if (!indoor) crashDetector.start()
 
         ride = RideState.Moving
+        // A ride needs GPS and the barometer now, not after the wake delay.
+        openSensorGate()
+        syncLocationSensors()
+        djiRemote.resumeRetries()
         startedAtMs = System.currentTimeMillis()
         movingSec = 0
         lastGpsLoc = null
@@ -499,9 +591,10 @@ class RideRecorderService : Service() {
 
         records.clear()
         journalFlushedIdx = 0
-        trackPreview.clear()
+        clearTrackPreview()
         pauses.clear()
         laps.clear()
+        lapStats.reset()
         barometer.resetTotals()
         barometer.setAccumulating(true)
 
@@ -520,6 +613,10 @@ class RideRecorderService : Service() {
 
         acquireWakeLock()
         audioCues.intervalStartWork()
+        // The first second of the ride counts from here, not from the slower idle tick.
+        handler.removeCallbacks(tickRunnable)
+        nextTickAtMs = SystemClock.uptimeMillis() + 1_000L
+        handler.postAtTime(tickRunnable, nextTickAtMs)
         emitSnapshot()
     }
 
@@ -539,6 +636,7 @@ class RideRecorderService : Service() {
             is RideState.Finishing -> resumeFromManualStop(now)
         }
         barometer.setAccumulating(isAccumulating)
+        syncLocationSensors()
         flushJournal(force = true)
         emitSnapshot()
     }
@@ -554,6 +652,7 @@ class RideRecorderService : Service() {
         if (ride !is RideState.Finishing) return
         resumeFromManualStop(System.currentTimeMillis())
         barometer.setAccumulating(isAccumulating)
+        syncLocationSensors()
         flushJournal(force = true)
         emitSnapshot()
     }
@@ -675,6 +774,7 @@ class RideRecorderService : Service() {
         )
 
         ride = RideState.Idle
+        syncLocationSensors()
         // A rider who is saving the ride is not lying in a ditch: an unanswered countdown must
         // not carry on and raise an SOS after the ride has been put away.
         crash = CrashAlert.None
@@ -876,15 +976,17 @@ class RideRecorderService : Service() {
         barometer.setAccumulating(false)
         journal.clear()
         ride = RideState.Idle
+        syncLocationSensors()
         lastGpsLoc = null
         lastGpsFixMs = 0L
         activeWorkoutName = null
         activeIntervals = emptyList()
         records.clear()
         journalFlushedIdx = 0
-        trackPreview.clear()
+        clearTrackPreview()
         pauses.clear()
         laps.clear()
+        lapStats.reset()
         hrSparkRing.fill(0); hrSparkIdx = 0; hrSparkCount = 0
         elevSparkRing.fill(0f); elevSparkIdx = 0; elevSparkCount = 0
         activeFuelMsg = null
@@ -897,7 +999,8 @@ class RideRecorderService : Service() {
     private fun flushJournal(force: Boolean = false) {
         if (!isRecording || startedAtMs <= 0L) return
         val unqueued = records.size - journalFlushedIdx
-        if (!force && unqueued < 10) return
+        // Samples go to flash in batches of ~30 s; a forced flush also syncs the lap/pause meta.
+        if (!force && unqueued < JOURNAL_BATCH_SEC) return
         val batch = if (unqueued > 0) records.subList(journalFlushedIdx, records.size).toList() else emptyList()
         journalFlushedIdx = records.size
         journal.appendBatch(
@@ -910,13 +1013,14 @@ class RideRecorderService : Service() {
             ascentM = barometer.totalAscentM,
             descentM = barometer.totalDescentM,
             pauses = pauses,
-            laps = laps
+            laps = laps,
+            force = force
         )
     }
 
     private fun onGpsFix(loc: Location) {
         // Only between rides: moving the wall clock mid-ride would corrupt the ride's timestamps.
-        if (!isRecording) com.formendurance.headunit.device.ClockDiscipline.syncFromGps(this, loc)
+        if (!isRecording) syncClockFromGps(loc)
         if (loc.hasAltitude() && loc.accuracy <= 15f) {
             // First calibration moves the altitude by tens of metres in one step; restart the
             // grade window, or the next 25 m would show a ±25% wall that is not there.
@@ -925,7 +1029,8 @@ class RideRecorderService : Service() {
                 gradeRefDistM = distanceM
             }
         }
-        if (djiRemote.state.connected) {
+        // The camera only embeds telemetry while it is filming, and only a recorded ride needs it.
+        if (isRecording && djiRemote.state.recording) {
             djiRemote.pushGpsLocation(loc)
         }
         val nowMs = if (loc.elapsedRealtimeNanos > 0L) {
@@ -943,6 +1048,7 @@ class RideRecorderService : Service() {
                 (prev.distanceTo(loc) / ((nowMs - prevMs) / 1000.0)).coerceIn(0.0, 40.0)
             else -> 0.0
         }
+        crashDetector.onSpeed(speedMps)
 
         // [lastGpsLoc] is the anchor distance is measured from. While nothing is being recorded
         // it simply follows the rider, so stopping, pausing or coasting never adds a jump later.
@@ -974,6 +1080,7 @@ class RideRecorderService : Service() {
             distSinceCrumbM = 0.0
             trackPreview += Pair(loc.latitude, loc.longitude)
             if (trackPreview.size > 1200) trackPreview.removeAt(0)
+            trackPreviewVersion++
         }
 
         val alt = barometer.currentAltitudeM ?: if (loc.hasAltitude()) loc.altitude else null
@@ -991,12 +1098,34 @@ class RideRecorderService : Service() {
         }
     }
 
-    private fun tick1Hz() {
-        djiRemote.tickOneSecond()
+    /**
+     * Sets the wall clock from a GPS fix until it has agreed with GPS once since the last wake.
+     * After that, every later fix would only repeat the same checks for nothing. [ClockDiscipline]
+     * is a quiet no-op on a unit that is not Device Owner, so a try is also limited to one per 30 s.
+     */
+    private fun syncClockFromGps(loc: Location) {
+        if (clockSync == ClockSync.DONE) return
+        val nowMs = SystemClock.elapsedRealtime()
+        if (nowMs < nextClockTryMs) return
+        nextClockTryMs = nowMs + 30_000L
+        com.formendurance.headunit.device.ClockDiscipline.syncFromGps(this, loc)
+        // Agreement is judged here, after the call, so it covers both "was already right" and "just set".
+        val ageMs = if (loc.elapsedRealtimeNanos > 0L) {
+            (SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos) / 1_000_000L
+        } else 0L
+        val plausible = loc.time >= 1_704_067_200_000L // before 2024: the receiver has no real time yet
+        if (plausible && ageMs in 0..2_000L && kotlin.math.abs(loc.time + ageMs - System.currentTimeMillis()) <= 2_000L) {
+            clockSync = ClockSync.DONE
+        }
+    }
 
-        // Location permission may be granted after the service starts; keep asking until
-        // Android accepts the request (a no-op once it has, and while sensors are in standby).
-        if (sensorPower == SensorPower.AWAKE && !gps.isListening) gps.start()
+    private fun tick1Hz() {
+        djiRemote.tickOneSecond(if (isRecording) 1 else 2)
+
+        // Location permission may be granted after the service starts, a long pause may have
+        // switched GPS off, and a wake may still be holding it: keep GPS and the barometer in line
+        // with the ride (a no-op once they are, and while sensors are in standby).
+        syncLocationSensors()
         // With no fix for 3 s the last road speed is no longer true: without this a rider who
         // walked into a cafe kept "riding" at their last speed on screen and in the file.
         if (!gps.hasFreshFix(3_000L)) speedMps = 0.0
@@ -1137,6 +1266,7 @@ class RideRecorderService : Service() {
             }
             if (cad != null) { cadSum += cad; cadCount++; if (cad > maxCad) maxCad = cad }
 
+            lapStats.add(loc?.latitude, loc?.longitude, speedMps, pwr, hr, cad)
             records += RideRecord(
                 tMs = System.currentTimeMillis(),
                 lat = loc?.latitude,
@@ -1170,9 +1300,40 @@ class RideRecorderService : Service() {
         laps.forEachIndexed { idx, lap ->
             out += LiveLapItem(number = idx + 1, isCurrent = false, lap = lap)
         }
-        val currentLap = buildLapFromSlice(System.currentTimeMillis(), trigger = 0)
+        val currentLap = buildLiveLap(System.currentTimeMillis())
         out += LiveLapItem(number = laps.size + 1, isCurrent = true, lap = currentLap)
         return out
+    }
+
+    /**
+     * The lap in progress, from [lapStats] instead of a pass over every sample of the lap. It must
+     * give exactly what [buildLapFromSlice] gives for the same samples; that one stays for closing
+     * a lap and finishing, where the result is saved.
+     */
+    private fun buildLiveLap(endMs: Long): RideLap {
+        val st = lapStats
+        val lapDist = (distanceM - lapStartDistM).coerceAtLeast(0.0)
+        val lapMov = st.count.toDouble()
+        return RideLap(
+            startMs = lapStartMs, endMs = endMs,
+            startLat = st.startLat, startLon = st.startLon,
+            endLat = st.endLat, endLon = st.endLon,
+            elapsedSec = ((endMs - lapStartMs) / 1000.0).coerceAtLeast(0.0),
+            movingSec = lapMov, distanceM = lapDist,
+            avgSpeedMps = if (lapMov > 0.0) lapDist / lapMov else 0.0,
+            maxSpeedMps = st.maxSpeed,
+            avgHr = if (st.hrCount > 0) (st.hrSum.toDouble() / st.hrCount).roundToInt() else null,
+            maxHr = if (st.hrCount > 0) st.hrMax else null,
+            avgCadence = if (st.cadCount > 0) (st.cadSum.toDouble() / st.cadCount).roundToInt() else null,
+            maxCadence = if (st.cadCount > 0) st.cadMax else null,
+            ascentM = (barometer.totalAscentM - lapStartAscentM).coerceAtLeast(0.0),
+            descentM = (barometer.totalDescentM - lapStartDescentM).coerceAtLeast(0.0),
+            avgPower = if (st.pwrCount > 0) (st.pwrSum.toDouble() / st.pwrCount).roundToInt() else null,
+            maxPower = if (st.pwrCount > 0) st.pwrMax else null,
+            normalizedPower = st.normalizedPower(),
+            workJoules = if (st.pwrCount > 0) st.pwrSum else null,
+            trigger = 0
+        )
     }
 
     private fun computeLapNormalizedPower(pwrs: List<Int>): Int? {
@@ -1232,25 +1393,46 @@ class RideRecorderService : Service() {
         lapStartDistM = distanceM
         lapStartAscentM = barometer.totalAscentM
         lapStartDescentM = barometer.totalDescentM
+        lapStats.reset()
     }
 
     private fun computeNormalizedPower(): Int? =
         if (npSampleCount == 0) null else (npFourthSum / npSampleCount).pow(0.25).toInt()
 
+    /**
+     * Where the rider is in the workout. The tick and the snapshot both ask once a second, so the
+     * answer is kept until the workout, its name or the elapsed second changes, and the total
+     * length is added up once per workout rather than once per call.
+     */
     private fun buildWorkoutProgress(): WorkoutProgress? {
         val name = activeWorkoutName ?: return null
-        if (activeIntervals.isEmpty()) return null
-        val totalDur = activeIntervals.sumOf { it.durationSec }
+        val intervals = activeIntervals
+        if (intervals.isEmpty()) return null
+        val memo = workoutMemo
+        if (memo.intervals === intervals && memo.name == name && memo.elapsedSec == workoutElapsedSec) return memo.value
+        if (memo.intervals !== intervals) {
+            memo.intervals = intervals
+            memo.totalSec = intervals.sumOf { it.durationSec }
+        }
+        val totalDur = memo.totalSec
+        var result: WorkoutProgress? = null
         var acc = 0
-        for (i in activeIntervals.indices) {
-            val d = activeIntervals[i].durationSec
+        for (i in intervals.indices) {
+            val d = intervals[i].durationSec
             if (workoutElapsedSec < acc + d) {
                 val stepElapsed = workoutElapsedSec - acc
-                return WorkoutProgress(name, activeIntervals, i, stepElapsed, d - stepElapsed, workoutElapsedSec, totalDur, false)
+                result = WorkoutProgress(name, intervals, i, stepElapsed, d - stepElapsed, workoutElapsedSec, totalDur, false)
+                break
             }
             acc += d
         }
-        return WorkoutProgress(name, activeIntervals, activeIntervals.lastIndex, 0, 0, totalDur, totalDur, true)
+        if (result == null) {
+            result = WorkoutProgress(name, intervals, intervals.lastIndex, 0, 0, totalDur, totalDur, true)
+        }
+        memo.name = name
+        memo.elapsedSec = workoutElapsedSec
+        memo.value = result
+        return result
     }
 
     private fun readBatteryPercent(): Int {
@@ -1265,6 +1447,9 @@ class RideRecorderService : Service() {
     }
 
     private fun emitSnapshot() {
+        lastSnapshotAtMs = SystemClock.uptimeMillis()
+        val djiNow = djiRemote.state
+        djiShown = djiNow
         val profile = cachedProfile
         val p3 = if (power3sWindow.isNotEmpty()) power3sWindow.average().toInt() else null
         val np = computeNormalizedPower()
@@ -1310,15 +1495,16 @@ class RideRecorderService : Service() {
                 liveVamMph = analytics.liveVamMph,
                 lapCount = laps.size + 1,
                 offCourseMeters = if (isRecording) climbProEngine.offCourseMeters else null,
-                currentLap = if (isRecording) buildLapFromSlice(System.currentTimeMillis(), trigger = 0) else null,
+                currentLap = if (isRecording) buildLiveLap(System.currentTimeMillis()) else null,
                 lastLap = laps.lastOrNull(),
                 gpsLocked = gps.isLocked,
                 hrConnected = bleSensors.isHrConnected,
                 powerConnected = bleSensors.isPowerConnected,
                 radarConnected = bleSensors.isRadarConnected,
                 radarTargets = bleSensors.activeRadarTargets(),
-                djiState = djiRemote.state,
-                workoutProgress = buildWorkoutProgress(),
+                djiState = djiNow,
+                // No ride, no workout: skip the lookup rather than build it for nothing.
+                workoutProgress = if (isRecording) buildWorkoutProgress() else null,
                 climbPro = lastClimbPro,
                 fuelAlertMessage = activeFuelMsg,
                 upcomingTurnText = activeTurnText,
@@ -1327,10 +1513,37 @@ class RideRecorderService : Service() {
                 powerSparkline = analytics.getPowerSparkline(),
                 hrSparkline = getHrSparkline(),
                 elevationSparkline = getElevationSparkline(),
-                trackPreview = trackPreview.toList(),
+                trackPreview = trackPreviewSnapshot(),
                 batteryPercent = readBatteryPercent()
             )
         )
+    }
+
+    private fun clearTrackPreview() {
+        trackPreview.clear()
+        trackPreviewVersion++
+    }
+
+    /** A copy of the breadcrumb trail for the snapshot, made again only after the trail has changed. */
+    private fun trackPreviewSnapshot(): List<Pair<Double, Double>> {
+        if (trackPreviewCopyVersion != trackPreviewVersion) {
+            trackPreviewCopy = trackPreview.toList()
+            trackPreviewCopyVersion = trackPreviewVersion
+        }
+        return trackPreviewCopy
+    }
+
+    // The camera reports many small changes; the screen only needs the ones it shows, and at
+    // most once a second (the 1 Hz loop publishes a snapshot with the camera state anyway).
+    private var djiShown: DjiCameraState? = null
+    private var lastSnapshotAtMs = 0L
+    private val djiEmitRunnable = Runnable { if (djiRemote.state != djiShown) emitSnapshot() }
+
+    private fun onDjiStateChanged(next: DjiCameraState) {
+        if (next == djiShown) return
+        val sinceLast = SystemClock.uptimeMillis() - lastSnapshotAtMs
+        handler.removeCallbacks(djiEmitRunnable)
+        if (sinceLast >= 1_000L) emitSnapshot() else handler.postDelayed(djiEmitRunnable, 1_000L - sinceLast)
     }
 
     private fun getHrSparkline(): IntArray {
@@ -1375,5 +1588,90 @@ class RideRecorderService : Service() {
     private fun releaseWakeLock() {
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         wakeLock = null
+    }
+
+    /** Memo for [buildWorkoutProgress]. */
+    private class WorkoutProgressMemo {
+        var intervals: List<FlatInterval>? = null
+        var name: String? = null
+        var elapsedSec = -1
+        var totalSec = 0
+        var value: WorkoutProgress? = null
+    }
+
+    /**
+     * Totals of the samples of the lap in progress, added to once per recorded second. Gives the
+     * same numbers as averaging, maxing and normalising the lap's samples afterwards: sums of
+     * whole numbers are exact, and the normalised-power window is advanced with the same
+     * additions in the same order.
+     */
+    private class LapStats {
+        var count = 0
+        var startLat: Double? = null; var startLon: Double? = null
+        var endLat: Double? = null; var endLon: Double? = null
+        var maxSpeed: Double? = null
+        var pwrCount = 0; var pwrSum = 0L; var pwrMax = 0
+        var hrCount = 0; var hrSum = 0L; var hrMax = 0
+        var cadCount = 0; var cadSum = 0L; var cadMax = 0
+        private val npWindow = IntArray(30)
+        private var npWindowSum = 0.0
+        private var npFourthSum = 0.0
+        private var npWindows = 0
+
+        fun reset() {
+            count = 0
+            startLat = null; startLon = null; endLat = null; endLon = null
+            maxSpeed = null
+            pwrCount = 0; pwrSum = 0L; pwrMax = 0
+            hrCount = 0; hrSum = 0L; hrMax = 0
+            cadCount = 0; cadSum = 0L; cadMax = 0
+            npWindowSum = 0.0; npFourthSum = 0.0; npWindows = 0
+        }
+
+        fun add(lat: Double?, lon: Double?, speed: Double, pwr: Int?, hr: Int?, cad: Int?) {
+            count++
+            if (lat != null) { if (startLat == null) startLat = lat; endLat = lat }
+            if (lon != null) { if (startLon == null) startLon = lon; endLon = lon }
+            val m = maxSpeed
+            if (m == null || speed > m) maxSpeed = speed
+            if (pwr != null) {
+                val slot = pwrCount % 30
+                if (pwrCount < 30) {
+                    npWindowSum += pwr
+                    if (pwrCount == 29) {
+                        npFourthSum = (npWindowSum / 30.0).pow(4.0)
+                        npWindows = 1
+                    }
+                } else {
+                    npWindowSum += pwr - npWindow[slot]
+                    npFourthSum += (npWindowSum / 30.0).pow(4.0)
+                    npWindows++
+                }
+                npWindow[slot] = pwr
+                pwrSum += pwr
+                if (pwrCount == 0 || pwr > pwrMax) pwrMax = pwr
+                pwrCount++
+            }
+            if (hr != null) { hrSum += hr; if (hrCount == 0 || hr > hrMax) hrMax = hr; hrCount++ }
+            if (cad != null) { cadSum += cad; if (cadCount == 0 || cad > cadMax) cadMax = cad; cadCount++ }
+        }
+
+        /** Same rule as the lap's slice calculation: a plain average under 30 samples, else 30 s rolling to the 4th. */
+        fun normalizedPower(): Int? = when {
+            pwrCount == 0 -> null
+            pwrCount < 30 -> (pwrSum.toDouble() / pwrCount).roundToInt()
+            else -> (npFourthSum / npWindows).pow(0.25).roundToInt()
+        }
+    }
+
+    private companion object {
+        /** Delay before the first GPS fix and barometer reading after a wake (see [SensorGate]). */
+        const val SENSOR_WAKE_DELAY_MS = 8_000L
+        /** A manual pause or the summary screen this long switches GPS off. */
+        const val GPS_PAUSE_OFF_MS = 60_000L
+        /** Tick period while no ride exists. */
+        const val IDLE_TICK_MS = 2_000L
+        /** Recorded seconds per journal write. */
+        const val JOURNAL_BATCH_SEC = 30
     }
 }

@@ -96,7 +96,38 @@ if errorlevel 1 "%ADB_BIN%" shell settings put global airplane_mode_on 1
 "%ADB_BIN%" shell settings put global window_animation_scale 0
 "%ADB_BIN%" shell settings put global transition_animation_scale 0
 "%ADB_BIN%" shell settings put global animator_duration_scale 0
-"%ADB_BIN%" shell settings put system screen_off_timeout 60000
+"%ADB_BIN%" shell settings put system screen_off_timeout 30000
+
+rem Idle battery: the same settings the app re-applies to itself at every start
+rem (device/PowerPolicy.kt), set here too so they hold before the app first runs. Best effort.
+set "SDK_INT=0"
+for /f "delims=" %%v in ('"%ADB_BIN%" shell getprop ro.build.version.sdk') do set "SDK_INT=%%v"
+set "SDK_INT=!SDK_INT: =!"
+"%ADB_BIN%" shell pm grant %PKG% android.permission.WRITE_SECURE_SETTINGS >nul 2>nul
+"%ADB_BIN%" shell appops set %PKG% WRITE_SETTINGS allow >nul 2>nul
+for %%k in (
+  automatic_power_save_mode=0 low_power_trigger_level=0 wifi_scan_always_enabled=0
+  ble_scan_always_enabled=0 wifi_wakeup_enabled=0 network_recommendations_enabled=0
+  mobile_data_always_on=0 adaptive_battery_management_enabled=0
+) do for /f "tokens=1,2 delims==" %%a in ("%%k") do "%ADB_BIN%" shell settings put global %%a %%b >nul 2>nul
+for %%k in (
+  doze_enabled=0 doze_pulse_on_pick_up=0 doze_pulse_on_double_tap=0 doze_tap_gesture=0
+  doze_wake_screen_gesture=0 wake_gesture_enabled=0 screensaver_enabled=0
+  camera_double_tap_power_gesture_disabled=1
+) do for /f "tokens=1,2 delims==" %%a in ("%%k") do "%ADB_BIN%" shell settings put secure %%a %%b >nul 2>nul
+for %%k in (
+  peak_refresh_rate=60.0 min_refresh_rate=60.0 haptic_feedback_enabled=0 sound_effects_enabled=0
+) do for /f "tokens=1,2 delims==" %%a in ("%%k") do "%ADB_BIN%" shell settings put system %%a %%b >nul 2>nul
+rem Battery Saver must not switch GPS off when the screen is off mid-ride.
+"%ADB_BIN%" shell settings put global battery_saver_constants "location_mode=0" >nul 2>nul
+rem The app uses GPS only; Android 9 and older have a GPS-only location mode.
+set "GPS_ONLY=0"
+if %SDK_INT% GTR 0 if %SDK_INT% LEQ 28 set "GPS_ONLY=1"
+if "%GPS_ONLY%"=="1" "%ADB_BIN%" shell settings put secure location_mode 1 >nul 2>nul
+"%ADB_BIN%" shell svc nfc disable >nul 2>nul
+rem Nothing else turns Bluetooth on, and the sensors need it.
+"%ADB_BIN%" shell svc bluetooth enable >nul 2>nul
+if errorlevel 1 "%ADB_BIN%" shell cmd bluetooth_manager enable >nul 2>nul
 
 echo ==^> [4/7] Styling the system to match Form ^(dark theme, no lock screen^)...
 "%ADB_BIN%" shell cmd uimode night yes >nul 2>nul
@@ -117,6 +148,15 @@ for %%b in (
   com.android.vending com.google.android.gms com.google.android.gsf
   com.samsung.android.bixby.agent com.samsung.android.app.spage
   com.samsung.android.messaging com.samsung.android.dialer com.sec.android.app.sbrowser
+  com.google.android.as com.google.android.partnersetup com.google.android.onetimeinitializer
+  com.google.android.feedback com.google.android.syncadapters.contacts
+  com.google.android.syncadapters.calendar com.google.android.printservice.recommendation
+  com.google.android.apps.customization.pixel
+  com.samsung.android.game.gos com.samsung.android.game.gametools com.samsung.android.game.gamehome
+  com.samsung.android.app.cocktailbarservice com.samsung.android.scloud
+  com.samsung.android.bixby.service com.samsung.android.bixby.wakeup
+  com.samsung.android.visionintelligence com.samsung.android.app.aodservice
+  com.samsung.android.rubin.app
 ) do "%ADB_BIN%" shell pm disable-user --user 0 %%b >nul 2>nul
 
 echo ==^> [6/7] Setting Form Head Unit as dedicated Bike Computer Launcher...
@@ -140,6 +180,13 @@ if "%KIOSK%"=="1" (
   echo   Form Head Unit runs, but it is not a kiosk and CANNOT update itself:
   echo   every firmware update will need this cable again.
   echo   To fix: remove every account in the phone's Settings, then run this again.
+)
+set "NEEDS_RESTART=0"
+if %SDK_INT% GTR 0 if %SDK_INT% LSS 30 set "NEEDS_RESTART=1"
+if "%NEEDS_RESTART%"=="1" (
+  echo.
+  echo   ^>^> RESTART THE PHONE ONCE NOW ^(hold Power, tap Restart^): on Android 9 and 10
+  echo      airplane mode only takes effect after a restart.
 )
 echo   Unplug USB and open Form Mobile -^> Devices -^> Sync Head Unit.
 echo ================================================================

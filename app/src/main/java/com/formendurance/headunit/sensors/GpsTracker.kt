@@ -19,7 +19,8 @@ class GpsTracker(
 ) : LocationListener {
     private val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
 
-    var lastLocation: Location? = null
+    // Read by the crash detector's sensor thread as well as the main thread.
+    @Volatile var lastLocation: Location? = null
         private set
 
     val isLocked: Boolean

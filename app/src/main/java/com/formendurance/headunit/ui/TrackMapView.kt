@@ -2,6 +2,7 @@ package com.formendurance.headunit.ui
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -37,6 +38,43 @@ class TrackMapView(context: Context) : View(context) {
     private val tilePaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 190 }
     private val path = Path()
     private val fillPath = Path()
+
+    /**
+     * A route or trail projected once into plain numbers around its own first point. Moving the
+     * rider or changing the zoom only changes the matrix it is drawn through, so the whole
+     * course is not run through log/tan and rebuilt into a Path on every frame.
+     */
+    private class ProjectedPath {
+        val path = Path()
+        var valid = false
+        /** The first point, in the same units the source projection uses (degrees or tile index). */
+        var originX = 0.0
+        var originY = 0.0
+    }
+    private class LatLonBounds {
+        var minLat = Double.MAX_VALUE
+        var maxLat = -Double.MAX_VALUE
+        var minLon = Double.MAX_VALUE
+        var maxLon = -Double.MAX_VALUE
+        fun reset() {
+            minLat = Double.MAX_VALUE; maxLat = -Double.MAX_VALUE
+            minLon = Double.MAX_VALUE; maxLon = -Double.MAX_VALUE
+        }
+        fun add(lat: Double, lon: Double) {
+            if (lat < minLat) minLat = lat; if (lat > maxLat) maxLat = lat
+            if (lon < minLon) minLon = lon; if (lon > maxLon) maxLon = lon
+        }
+    }
+    // Vector map: x = longitude offset, y = minus latitude offset, in degrees from the first point.
+    private val courseVec = ProjectedPath()
+    private val trackVec = ProjectedPath()
+    // Street-tile map: offsets in pixels at the fixed tile zoom.
+    private val courseTile = ProjectedPath()
+    private val trackTile = ProjectedPath()
+    private val courseBounds = LatLonBounds()
+    private val trackBounds = LatLonBounds()
+    private val projection = Matrix()
+    private val drawPath = Path()
     private val coursePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         // The road ahead has to read at a glance in daylight; the old dark slate did not.
         color = FormTheme.DOT_ACCENT
@@ -101,14 +139,69 @@ class TrackMapView(context: Context) : View(context) {
         powerLive: Boolean? = null,
         route: com.formendurance.headunit.model.RouteProgress? = null
     ) {
+        val ftpNow = ftp.coerceAtLeast(100)
+        val courseChanged = !(course === coursePoints || course == coursePoints)
+        val trackChanged = !(points === trackPoints || points == trackPoints)
+        // The same picture arrives while the rider is stopped or coasting: only draw on a change.
+        if (!courseChanged && !trackChanged && this.route == route && offCourseM == offCourseMeters &&
+            sparkline.contentEquals(sparklineWatts) && ftpWatts == ftpNow && powerSensorLive == powerLive
+        ) return
         this.route = route
-        trackPoints = points
-        coursePoints = course
+        if (trackChanged) {
+            trackPoints = points
+            trackVec.valid = false
+            trackTile.valid = false
+            trackBounds.reset()
+            for ((lat, lon) in points) trackBounds.add(lat, lon)
+        }
+        if (courseChanged) {
+            coursePoints = course
+            courseVec.valid = false
+            courseTile.valid = false
+            courseBounds.reset()
+            for ((lat, lon) in course) courseBounds.add(lat, lon)
+        }
         offCourseM = offCourseMeters
         sparkline = sparklineWatts
-        ftpWatts = ftp.coerceAtLeast(100)
+        ftpWatts = ftpNow
         powerSensorLive = powerLive
         invalidate()
+    }
+
+    /** Fills [out] with [points] projected around their first point, thinned to at most [maxPoints]. */
+    private fun buildProjected(points: List<Pair<Double, Double>>, tile: Boolean, maxPoints: Int, out: ProjectedPath) {
+        out.path.reset()
+        out.valid = true
+        val n = points.size
+        if (n < 2) return
+        val o = points[0]
+        val oTx = if (tile) OfflineMapManager.lonToTileX(o.second, TILE_ZOOM) else o.second
+        val oTy = if (tile) OfflineMapManager.latToTileY(o.first, TILE_ZOOM) else o.first
+        out.originX = oTx
+        out.originY = oTy
+        val stride = if (n > maxPoints) ceil(n / maxPoints.toDouble()).toInt() else 1
+        var i = 0
+        while (i < n) {
+            val (lat, lon) = points[i]
+            val x: Double
+            val y: Double
+            if (tile) {
+                x = (OfflineMapManager.lonToTileX(lon, TILE_ZOOM) - oTx) * TILE_SIZE
+                y = (OfflineMapManager.latToTileY(lat, TILE_ZOOM) - oTy) * TILE_SIZE
+            } else {
+                x = lon - oTx
+                y = -(lat - oTy)
+            }
+            if (i == 0) out.path.moveTo(x.toFloat(), y.toFloat()) else out.path.lineTo(x.toFloat(), y.toFloat())
+            // Thinning must still end exactly on the last point, where the rider is.
+            i = if (i < n - 1 && i + stride > n - 1) n - 1 else i + stride
+        }
+    }
+
+    /** Draws a cached projection through [projection] with [paint]. */
+    private fun drawProjected(canvas: Canvas, src: ProjectedPath, paint: Paint) {
+        src.path.transform(projection, drawPath)
+        canvas.drawPath(drawPath, paint)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -175,37 +268,33 @@ class TrackMapView(context: Context) : View(context) {
             }
 
             if (coursePoints.size >= 2) {
-                path.reset()
-                coursePoints.forEachIndexed { idx, (lat, lon) ->
-                    val px = cx + ((OfflineMapManager.lonToTileX(lon, z) - centerTx) * tileSize).toFloat()
-                    val py = cy + ((OfflineMapManager.latToTileY(lat, z) - centerTy) * tileSize).toFloat()
-                    if (idx == 0) path.moveTo(px, py) else path.lineTo(px, py)
-                }
-                canvas.drawPath(path, coursePaint)
+                if (!courseTile.valid) buildProjected(coursePoints, true, MAX_COURSE_DRAW_POINTS, courseTile)
+                projection.setTranslate(
+                    cx + ((courseTile.originX - centerTx) * tileSize).toFloat(),
+                    cy + ((courseTile.originY - centerTy) * tileSize).toFloat()
+                )
+                drawProjected(canvas, courseTile, coursePaint)
             }
             if (trackPoints.size >= 2) {
-                path.reset()
-                trackPoints.forEachIndexed { idx, (lat, lon) ->
-                    val px = cx + ((OfflineMapManager.lonToTileX(lon, z) - centerTx) * tileSize).toFloat()
-                    val py = cy + ((OfflineMapManager.latToTileY(lat, z) - centerTy) * tileSize).toFloat()
-                    if (idx == 0) path.moveTo(px, py) else path.lineTo(px, py)
-                }
-                canvas.drawPath(path, trailPaint)
+                if (!trackTile.valid) buildProjected(trackPoints, true, Int.MAX_VALUE, trackTile)
+                projection.setTranslate(
+                    cx + ((trackTile.originX - centerTx) * tileSize).toFloat(),
+                    cy + ((trackTile.originY - centerTy) * tileSize).toFloat()
+                )
+                drawProjected(canvas, trackTile, trailPaint)
             }
             // The map is centred on the rider only when there is a fix. Before the first fix
             // it is centred on the start of the course, and no rider dot is drawn.
             if (rider != null) canvas.drawCircle(cx, cy, riderDotRadius, posPaint)
             canvas.restore()
         } else if (boundsSrc.size >= 2 || rider != null) {
-            var minLat = Double.MAX_VALUE; var maxLat = -Double.MAX_VALUE
-            var minLon = Double.MAX_VALUE; var maxLon = -Double.MAX_VALUE
-            for ((lat, lon) in boundsSrc) {
-                if (lat < minLat) minLat = lat; if (lat > maxLat) maxLat = lat
-                if (lon < minLon) minLon = lon; if (lon > maxLon) maxLon = lon
-            }
-            for ((lat, lon) in trackPoints) {
-                if (lat < minLat) minLat = lat; if (lat > maxLat) maxLat = lat
-                if (lon < minLon) minLon = lon; if (lon > maxLon) maxLon = lon
+            // Bounds are kept up to date by [update]; the course ones are only used when a
+            // course is what the map is fitted to.
+            var minLat = trackBounds.minLat; var maxLat = trackBounds.maxLat
+            var minLon = trackBounds.minLon; var maxLon = trackBounds.maxLon
+            if (coursePoints.size >= 2) {
+                minLat = min(minLat, courseBounds.minLat); maxLat = max(maxLat, courseBounds.maxLat)
+                minLon = min(minLon, courseBounds.minLon); maxLon = max(maxLon, courseBounds.maxLon)
             }
             // Following a route: keep the rider in the middle with the next couple of
             // kilometres of road around them. Fitting the whole route in the frame, as before,
@@ -238,24 +327,16 @@ class TrackMapView(context: Context) : View(context) {
 
             // Draw planned GPX course line underneath
             if (coursePoints.size >= 2) {
-                path.reset()
-                coursePoints.forEachIndexed { idx, (lat, lon) ->
-                    val px = w / 2f + ((lon - midLon) * lonScale * scale).toFloat()
-                    val py = mapH / 2f - ((lat - midLat) * scale).toFloat()
-                    if (idx == 0) path.moveTo(px, py) else path.lineTo(px, py)
-                }
-                canvas.drawPath(path, coursePaint)
+                if (!courseVec.valid) buildProjected(coursePoints, false, MAX_COURSE_DRAW_POINTS, courseVec)
+                setVectorProjection(courseVec, midLat, midLon, lonScale, scale, w, mapH)
+                drawProjected(canvas, courseVec, coursePaint)
             }
 
             // Draw live ridden GPS trail
             if (trackPoints.size >= 2) {
-                path.reset()
-                trackPoints.forEachIndexed { idx, (lat, lon) ->
-                    val px = w / 2f + ((lon - midLon) * lonScale * scale).toFloat()
-                    val py = mapH / 2f - ((lat - midLat) * scale).toFloat()
-                    if (idx == 0) path.moveTo(px, py) else path.lineTo(px, py)
-                }
-                canvas.drawPath(path, trailPaint)
+                if (!trackVec.valid) buildProjected(trackPoints, false, Int.MAX_VALUE, trackVec)
+                setVectorProjection(trackVec, midLat, midLon, lonScale, scale, w, mapH)
+                drawProjected(canvas, trackVec, trailPaint)
             }
             // Current position: drawn from the first fix, not only once there is a trail.
             if (rider != null) {
@@ -336,6 +417,17 @@ class TrackMapView(context: Context) : View(context) {
         }
     }
 
+    /** Same mapping as drawing each point by hand: centred on (midLat, midLon), longitude squeezed by [lonScale]. */
+    private fun setVectorProjection(
+        src: ProjectedPath, midLat: Double, midLon: Double, lonScale: Double, scale: Float, w: Float, mapH: Float
+    ) {
+        projection.setScale((scale * lonScale).toFloat(), scale)
+        projection.postTranslate(
+            w / 2f + ((src.originX - midLon) * lonScale * scale).toFloat(),
+            mapH / 2f - ((src.originY - midLat) * scale).toFloat()
+        )
+    }
+
     private fun formatKm(m: Double): String =
         if (m >= 10_000.0) String.format(java.util.Locale.US, "%.0f", m / 1000.0)
         else String.format(java.util.Locale.US, "%.1f", m / 1000.0)
@@ -346,5 +438,9 @@ class TrackMapView(context: Context) : View(context) {
     private companion object {
         /** Ground shown across the shorter side of the map while following a route. */
         const val FOLLOW_SPAN_M = 1_200.0
+        /** A longer course is thinned to this many points for drawing; a phone screen cannot show more. */
+        const val MAX_COURSE_DRAW_POINTS = 600
+        const val TILE_ZOOM = 14
+        const val TILE_SIZE = 256.0
     }
 }

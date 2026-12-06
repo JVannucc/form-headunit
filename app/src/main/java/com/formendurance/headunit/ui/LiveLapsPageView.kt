@@ -322,6 +322,8 @@ class LiveLapsPageView(context: Context) : FrameLayout(context) {
     }
 
     fun update(items: List<LiveLapItem>, ftpWatts: Int) {
+        // While paused or stopped the laps do not change: leave the rows as they are.
+        if (items == latestItems && ftpWatts == this.ftpWatts) return
         latestItems = items
         this.ftpWatts = ftpWatts
         // Re-enter the current mode against the new data: a detail whose lap is gone becomes the list.

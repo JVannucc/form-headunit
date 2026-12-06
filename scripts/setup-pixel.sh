@@ -6,7 +6,7 @@
 # simply runs, so there is one list of steps to keep correct instead of two:
 #   1. Installs the form-headunit APK (and stops if that fails)
 #   2. Grants GPS + BLE permissions
-#   3. Airplane mode with Bluetooth + GPS on, animations off
+#   3. Airplane mode with Bluetooth + GPS on, animations off, idle-battery settings, NFC off
 #   4. Styles the system to match Form (dark theme, no lock screen)
 #   5. Strips phone/Google/Samsung bloatware (reversible: installer/restore-mac.command)
 #   6. Sets Form Head Unit as Device Owner + Home launcher (kiosk mode)

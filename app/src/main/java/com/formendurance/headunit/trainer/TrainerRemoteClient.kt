@@ -2,6 +2,7 @@ package com.formendurance.headunit.trainer
 
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -34,7 +35,7 @@ data class TrainerRemoteSnapshot(
  *   POST {origin}/ride/computer/{code}/command (Header: X-Form-Remote-Key: {secret})
  *
  * Matches TrainerRemoteController.php & TrainerRemoteService::ACTIONS 100%.
- * Zero WebView overhead — polls at 2 Hz and fires instant commands from physical buttons or taps.
+ * Zero WebView overhead — polls at 1 Hz (2 Hz briefly after a command) and fires instant commands from physical buttons or taps.
  */
 class TrainerRemoteClient(
     private val onState: (TrainerRemoteSnapshot) -> Unit,
@@ -50,12 +51,23 @@ class TrainerRemoteClient(
         val commands: ExecutorService = Executors.newSingleThreadExecutor()
         val canSend: Boolean get() = code.isNotEmpty() && secret.isNotEmpty()
 
+        /** Whether the poll loop is meant to be running. Suspended while the screen is off. */
+        @Volatile var polling: Polling = Polling.Running
+        /** Bumped each time the loop is stopped or restarted, so a loop step already queued dies. */
+        @Volatile var loopId = 0
+        /** Until this uptime the poll runs at 2 Hz, so the effect of a tap shows up quickly. */
+        @Volatile var fastUntilMs = 0L
+        /** Failures in a row; only touched on the poller thread. */
+        var errorsInRow = 0
+
         fun shutdown() {
             poller.shutdownNow()
             // Drops anything still queued, so a stale tap can never reach the trainer later.
             commands.shutdownNow()
         }
     }
+
+    private enum class Polling { Running, Suspended }
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -66,7 +78,42 @@ class TrainerRemoteClient(
         stop()
         val s = Session(origin.trimEnd('/'), code.uppercase().trim(), secret.trim())
         session = s
-        s.poller.scheduleWithFixedDelay({ pollOnce(s) }, 0L, 500L, TimeUnit.MILLISECONDS) // 2 Hz
+        scheduleLoop(s, s.loopId, 0L)
+    }
+
+    /**
+     * Stops polling while keeping the session (code and key), for when the screen goes off:
+     * nothing is fetched that nobody can see. [resumePolling] carries on from the same session.
+     */
+    fun suspendPolling() {
+        val s = session ?: return
+        s.polling = Polling.Suspended
+        s.loopId++
+    }
+
+    fun resumePolling() {
+        val s = session ?: return
+        if (s.polling == Polling.Running) return
+        s.polling = Polling.Running
+        s.loopId++
+        scheduleLoop(s, s.loopId, 0L)
+    }
+
+    /** One step of the poll loop: polls, then queues the next step at the pace the last result calls for. */
+    private fun scheduleLoop(s: Session, id: Int, delayMs: Long) {
+        runCatching {
+            s.poller.schedule(Runnable {
+                if (s.loopId != id || s.polling != Polling.Running) return@Runnable
+                pollOnce(s)
+                scheduleLoop(s, id, nextPollDelayMs(s))
+            }, delayMs, TimeUnit.MILLISECONDS)
+        } // RejectedExecutionException: the session closed.
+    }
+
+    private fun nextPollDelayMs(s: Session): Long = when {
+        s.errorsInRow >= ERRORS_BEFORE_BACKOFF -> BACKOFF_POLL_MS
+        SystemClock.elapsedRealtime() < s.fastUntilMs -> FAST_POLL_MS
+        else -> NORMAL_POLL_MS
     }
 
     fun stop() {
@@ -83,6 +130,7 @@ class TrainerRemoteClient(
     fun sendAction(action: String, extras: Map<String, Any> = emptyMap()) {
         val s = session ?: return
         if (!s.canSend) return
+        s.fastUntilMs = SystemClock.elapsedRealtime() + FAST_POLL_WINDOW_MS
         runCatching {
             s.commands.execute {
                 runCatching {
@@ -97,17 +145,15 @@ class TrainerRemoteClient(
                         setRequestProperty("X-Form-Remote-Key", s.secret)
                         setRequestProperty("X-Requested-With", "XMLHttpRequest")
                     }
-                    try {
-                        val body = JSONObject().apply {
-                            put("action", action)
-                            extras.forEach { (k, v) -> put(k, v) }
-                        }.toString()
-                        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
-                        val status = conn.responseCode
-                        if (status !in 200..299) deliver(s) { onError("Command failed (HTTP $status)") }
-                    } finally {
-                        conn.disconnect()
-                    }
+                    val body = JSONObject().apply {
+                        put("action", action)
+                        extras.forEach { (k, v) -> put(k, v) }
+                    }.toString()
+                    OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
+                    val status = conn.responseCode
+                    // Reading the reply to the end and closing it hands the connection back for reuse.
+                    drainAndClose(conn, status)
+                    if (status !in 200..299) deliver(s) { onError("Command failed (HTTP $status)") }
                 }.onFailure { err ->
                     deliver(s) { onError(err.message ?: "Command failed") }
                 }
@@ -136,20 +182,28 @@ class TrainerRemoteClient(
                 setRequestProperty("X-Form-Remote-Key", s.secret)
                 setRequestProperty("X-Requested-With", "XMLHttpRequest")
             }
-            try {
-                val status = conn.responseCode
-                if (status in 200..299) {
-                    val text = conn.inputStream.bufferedReader().use { it.readText() }
-                    val parsed = parseState(JSONObject(text))
-                    deliver(s) { onState(parsed) }
-                } else {
-                    deliver(s) { onError("Trainer HTTP $status") }
-                }
-            } finally {
-                conn.disconnect()
+            val status = conn.responseCode
+            if (status in 200..299) {
+                val text = conn.inputStream.bufferedReader().use { it.readText() }
+                val parsed = parseState(JSONObject(text))
+                s.errorsInRow = 0
+                deliver(s) { onState(parsed) }
+            } else {
+                drainAndClose(conn, status)
+                s.errorsInRow++
+                deliver(s) { onError("Trainer HTTP $status") }
             }
         }.onFailure { err ->
+            s.errorsInRow++
             deliver(s) { onError(err.message ?: "Trainer offline") }
+        }
+    }
+
+    /** Reads whatever the server sent and closes the stream, without dropping the connection. */
+    private fun drainAndClose(conn: HttpURLConnection, status: Int) {
+        runCatching {
+            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+            stream?.use { it.readBytes() }
         }
     }
 
@@ -183,4 +237,12 @@ class TrainerRemoteClient(
 
     private fun optDoubleOrNull(o: JSONObject, key: String): Double? =
         if (o.has(key) && !o.isNull(key)) o.optDouble(key) else null
+
+    private companion object {
+        const val NORMAL_POLL_MS = 1_000L
+        const val FAST_POLL_MS = 500L
+        const val FAST_POLL_WINDOW_MS = 5_000L
+        const val BACKOFF_POLL_MS = 5_000L
+        const val ERRORS_BEFORE_BACKOFF = 3
+    }
 }

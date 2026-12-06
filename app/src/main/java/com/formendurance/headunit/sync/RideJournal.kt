@@ -12,25 +12,43 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import android.os.SystemClock
 import kotlin.math.pow
 
 /**
  * Crash-proof mid-ride append-only journal.
- * Persists every ~10 s on a dedicated single-thread writer so a crash, reboot, or flat battery
- * never destroys an in-progress ride; auto-recovers into a valid .fit file on next boot.
+ * Persists every ~30 s on a dedicated single-thread writer so a crash, reboot, or flat battery
+ * never destroys an in-progress ride (at most the last ~30 s of samples can be lost);
+ * auto-recovers into a valid .fit file on next boot.
+ *
+ * Flash writes are the cost here, so the two files are treated differently. Samples are appended
+ * and synced on every batch. meta.json (laps, pauses, workout name) is rewritten and synced only
+ * when laps or pauses change, or when the caller forces it. In between, the running totals
+ * (distance, moving time, ascent, descent) go to meta.live.json about once a minute with no sync:
+ * if that file is torn by a power cut it is ignored, and the synced meta.json is never put at risk.
  */
 class RideJournal(context: Context) {
     private val dir = File(context.filesDir, "active_ride_journal").apply { mkdirs() }
     private val metaFile = File(dir, "meta.json")
     private val metaTmpFile = File(dir, "meta.json.tmp")
+    private val liveFile = File(dir, "meta.live.json")
     private val recordsFile = File(dir, "records.jsonl")
     private val executor = Executors.newSingleThreadExecutor()
+
+    /** What the last synced meta.json held, to tell when laps or pauses have changed since. */
+    private data class MetaShape(val lapCount: Int, val pauseCount: Int, val lastPauseEndMs: Long)
+    // Only touched on the executor thread.
+    private var syncedShape: MetaShape? = null
+    private var lastMetaWriteMs = 0L
 
     fun begin(startedAtMs: Long, workoutName: String?, ftpWatts: Int) {
         executor.execute {
             runCatching {
                 dir.mkdirs()
                 recordsFile.writeText("")
+                liveFile.delete() // a leftover from an earlier ride must not be read as this one's
+                syncedShape = MetaShape(0, 0, 0L)
+                lastMetaWriteMs = SystemClock.elapsedRealtime()
                 writeMetaAtomic(
                     startedAtMs = startedAtMs,
                     workoutName = workoutName,
@@ -56,7 +74,8 @@ class RideJournal(context: Context) {
         ascentM: Double,
         descentM: Double,
         pauses: List<RidePause>,
-        laps: List<RideLap>
+        laps: List<RideLap>,
+        force: Boolean = false
     ) {
         val recordsCopy = newRecords.toList()
         val pausesCopy = pauses.toList()
@@ -71,17 +90,26 @@ class RideJournal(context: Context) {
                     }
                     appendDurably(recordsFile, sb.toString())
                 }
-                writeMetaAtomic(
-                    startedAtMs = startedAtMs,
-                    workoutName = workoutName,
-                    ftpWatts = ftpWatts,
-                    distanceM = distanceM,
-                    movingSec = movingSec,
-                    ascentM = ascentM,
-                    descentM = descentM,
-                    pauses = pausesCopy,
-                    laps = lapsCopy
-                )
+                val shape = MetaShape(lapsCopy.size, pausesCopy.size, pausesCopy.lastOrNull()?.endMs ?: 0L)
+                val now = SystemClock.elapsedRealtime()
+                if (force || shape != syncedShape) {
+                    writeMetaAtomic(
+                        startedAtMs = startedAtMs,
+                        workoutName = workoutName,
+                        ftpWatts = ftpWatts,
+                        distanceM = distanceM,
+                        movingSec = movingSec,
+                        ascentM = ascentM,
+                        descentM = descentM,
+                        pauses = pausesCopy,
+                        laps = lapsCopy
+                    )
+                    syncedShape = shape
+                    lastMetaWriteMs = now
+                } else if (now - lastMetaWriteMs >= LIVE_META_EVERY_MS) {
+                    writeLiveTotals(startedAtMs, distanceM, movingSec, ascentM, descentM)
+                    lastMetaWriteMs = now
+                }
             }
         }
     }
@@ -143,11 +171,16 @@ class RideJournal(context: Context) {
                 }
             }
 
-            val distanceM = maxOf(meta.optDouble("distanceM", 0.0), lastRec.distanceM)
-            val movingSec = meta.optInt("movingSec", records.size).coerceAtLeast(records.size).toDouble()
+            // The synced meta can be a minute behind the samples; the live totals (if they belong to
+            // this ride and survived intact) are newer. Totals only ever grow, so take the larger.
+            val live = runCatching { JSONObject(liveFile.readText()) }.getOrNull()
+                ?.takeIf { meta.optLong("startedAtMs", 0L) > 0L && it.optLong("startedAtMs", -1L) == meta.optLong("startedAtMs", 0L) }
+            val distanceM = maxOf(meta.optDouble("distanceM", 0.0), live?.optDouble("distanceM", 0.0) ?: 0.0, lastRec.distanceM)
+            val movingSec = maxOf(meta.optInt("movingSec", records.size), live?.optInt("movingSec", 0) ?: 0)
+                .coerceAtLeast(records.size).toDouble()
             val elapsedSec = ((endedAtMs - startedAtMs) / 1000.0).coerceAtLeast(movingSec)
-            val ascentM = meta.optDouble("ascentM", 0.0).coerceAtLeast(0.0)
-            val descentM = meta.optDouble("descentM", 0.0).coerceAtLeast(0.0)
+            val ascentM = maxOf(meta.optDouble("ascentM", 0.0), live?.optDouble("ascentM", 0.0) ?: 0.0).coerceAtLeast(0.0)
+            val descentM = maxOf(meta.optDouble("descentM", 0.0), live?.optDouble("descentM", 0.0) ?: 0.0).coerceAtLeast(0.0)
 
             val pwrs = records.mapNotNull { it.powerWatts }
             val hrs = records.mapNotNull { it.heartRateBpm }
@@ -241,9 +274,22 @@ class RideJournal(context: Context) {
             runCatching {
                 metaFile.delete()
                 metaTmpFile.delete()
+                liveFile.delete()
                 recordsFile.delete()
             }
         }
+    }
+
+    /** Totals-only update between synced meta writes. Plain overwrite, no sync: see the class note. */
+    private fun writeLiveTotals(startedAtMs: Long, distanceM: Double, movingSec: Int, ascentM: Double, descentM: Double) {
+        val root = JSONObject().apply {
+            put("startedAtMs", startedAtMs)
+            put("distanceM", distanceM)
+            put("movingSec", movingSec)
+            put("ascentM", ascentM)
+            put("descentM", descentM)
+        }
+        liveFile.writeText(root.toString())
     }
 
     private fun writeMetaAtomic(
@@ -295,6 +341,11 @@ class RideJournal(context: Context) {
             out.write(text.toByteArray(Charsets.UTF_8))
             out.fd.sync()
         }
+    }
+
+    private companion object {
+        /** Gap between unsynced totals updates. Batches come every ~30 s, so this lands on every second one. */
+        const val LIVE_META_EVERY_MS = 50_000L
     }
 
     private fun recordToJson(r: RideRecord): JSONObject = JSONObject().apply {

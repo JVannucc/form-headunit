@@ -17,6 +17,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
@@ -135,6 +136,41 @@ class HeadUnitActivity : AppCompatActivity() {
 
     private var lastTrainerSnap = TrainerRemoteSnapshot()
 
+    /**
+     * Whether this window is on show. While [Hidden] (screen off, another app on top) nothing is
+     * drawn; only the work that must go on regardless runs. Changed in onStart and onStop only.
+     */
+    private enum class WindowState { Shown, Hidden }
+    private var windowState = WindowState.Hidden
+
+    /**
+     * What the screen is doing about power on the ride HUD. Awake: full brightness, kept on.
+     * Still: the rider has stopped, the clock runs, brightness unchanged. Dimmed: nearly black,
+     * still kept on. Released: the keep-on flag is cleared so the system timeout ends the screen.
+     * Changed only by [setScreenPower], decided only by [stepScreenPower].
+     */
+    private sealed class ScreenPower {
+        object Awake : ScreenPower()
+        data class Still(val sinceMs: Long) : ScreenPower()
+        data class Dimmed(val sinceMs: Long) : ScreenPower()
+        object Released : ScreenPower()
+    }
+    private var screenPower: ScreenPower = ScreenPower.Awake
+
+    /** What the ride bar's "More" dot and the quick drawer show, so they are only redrawn on a change. */
+    private data class DrawerKey(
+        val live: Boolean,
+        val phone: Boolean,
+        val dji: com.formendurance.headunit.model.DjiCameraState,
+        val route: com.formendurance.headunit.model.RouteProgress?,
+        val paused: Boolean
+    )
+    private var lastDrawerKey: DrawerKey? = null
+
+    /** The top bar has two looks; the font, size and spacing are only applied when it changes. */
+    private enum class StatusBarLook { None, Ride, Shell }
+    private var statusBarLook = StatusBarLook.None
+
     // Computer profiles state
     private var computerProfiles: MutableList<SyncedComputerProfile> = mutableListOf()
     private var activeProfileIndex = 0
@@ -238,6 +274,8 @@ class HeadUnitActivity : AppCompatActivity() {
 
     private val dynamicPageViews = mutableListOf<LinearLayout>()
     private val dynamicBindings = mutableListOf<DynamicCellBinding>()
+    /** The same bindings grouped by page (index 0 = ride page 1), so only the page on show is bound. */
+    private val dynamicBindingsByPage = mutableListOf<List<DynamicCellBinding>>()
 
     // Page 0 widgets
     private lateinit var stepLabelText: TextView
@@ -362,6 +400,11 @@ class HeadUnitActivity : AppCompatActivity() {
                 )
             }
         )
+        companionServer.onTrainerNone = { runOnUiThread { onNoTrainerRide() } }
+        // The rider opened Trainer before the phone was in reach: ask as soon as it is.
+        companionServer.onPhoneLinked = {
+            runOnUiThread { if (screen is Screen.TrainerRemote && !trainerLinked) askPhoneForTrainerRide() }
+        }
         companionServer.start()
         refreshHomeWorkout()
         maybeEnterKioskMode()
@@ -372,28 +415,92 @@ class HeadUnitActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        windowState = WindowState.Shown
         recorder?.uiShown(this)
         companionServer.start()
+        // Back on show: the ride clock starts again from full brightness.
+        setScreenPower(ScreenPower.Awake)
         updateKeepScreenOn()
+        if (inTrainerSession) trainerRemote.resumePolling()
         if (!currentSnap.isRecording && !inTrainerSession) {
             splashOverlay.playWake(currentSnap.batteryPercent)
         }
         if (isOnTab(MainTab.SENSORS)) renderSensorsView(force = true)
+        // Snapshots were not drawn while hidden: draw the latest one now.
+        renderSnapshot(currentSnap)
     }
 
     override fun onStop() {
         super.onStop()
+        windowState = WindowState.Hidden
+        setScreenPower(ScreenPower.Awake)
         updateKeepScreenOn()
+        // A scan nobody can see only drains the radio.
+        stopSensorsScan()
+        // A trainer session keeps its code and key, but nothing is fetched with the screen off.
+        if (inTrainerSession) trainerRemote.suspendPolling()
         // The service itself refuses to sleep during a ride or while another screen is showing.
-        if (!inTrainerSession) recorder?.uiHidden(this)
+        recorder?.uiHidden(this)
     }
 
+    /** Any touch or button press: the rider is looking at the unit, so it comes fully back. */
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        if (screenPower !is ScreenPower.Awake) stepScreenPower(currentSnap, null, riderInput = true)
+    }
+
+    /**
+     * Decides the next [ScreenPower] from the latest snapshot and whether the rider just touched
+     * the unit. Dimming applies to the live ride HUD only, never to the summary or editors.
+     */
+    private fun stepScreenPower(snap: LiveRideSnapshot, prev: LiveRideSnapshot?, riderInput: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        val applies = store.dimOnSteady && windowState == WindowState.Shown &&
+            screen is Screen.Ride && snap.isRecording
+        val moving = snap.speedKmh / 3.6 > MOVING_SPEED_MPS ||
+            (snap.powerWatts ?: 0) > 0 || (snap.cadenceRpm ?: 0) > 0
+        val alert = snap.crash !is CrashAlert.None || snap.upcomingTurnText != null ||
+            snap.fuelAlertMessage != null || snap.radarTargets.isNotEmpty() ||
+            (snap.isClimbing && prev?.isClimbing != true) || (snap.climbPro != null && prev?.climbPro == null)
+        val cur = screenPower
+        val next: ScreenPower = when {
+            !applies || riderInput || alert || moving -> ScreenPower.Awake
+            cur is ScreenPower.Awake -> ScreenPower.Still(now)
+            cur is ScreenPower.Still -> {
+                val after = if (snap.isPaused || snap.autoPaused) DIM_AFTER_PAUSED_MS else DIM_AFTER_STILL_MS
+                if (now - cur.sinceMs >= after) ScreenPower.Dimmed(now) else cur
+            }
+            cur is ScreenPower.Dimmed -> if (now - cur.sinceMs >= RELEASE_AFTER_DIMMED_MS) ScreenPower.Released else cur
+            else -> cur
+        }
+        setScreenPower(next)
+    }
+
+    /** The one place [screenPower] changes; the window follows from it. */
+    private fun setScreenPower(next: ScreenPower) {
+        if (next == screenPower) return
+        screenPower = next
+        updateKeepScreenOn()
+    }
+
+    /** Applies keep-on and brightness: both are derived from the ride state and [screenPower]. */
     private fun updateKeepScreenOn() {
-        val keepAwake = currentSnap.isRecording || inTrainerSession
-        if (keepAwake) {
+        val released = screenPower is ScreenPower.Released
+        val keepAwake = (currentSnap.isRecording || inTrainerSession) && !released
+        val flagOn = window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0
+        if (keepAwake && !flagOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
+        } else if (!keepAwake && flagOn) {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        val brightness = when (screenPower) {
+            is ScreenPower.Dimmed, is ScreenPower.Released -> DIM_BRIGHTNESS
+            else -> WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        }
+        val attrs = window.attributes
+        if (attrs.screenBrightness != brightness) {
+            attrs.screenBrightness = brightness
+            window.attributes = attrs
         }
     }
 
@@ -600,19 +707,6 @@ class HeadUnitActivity : AppCompatActivity() {
         val total = totalRidePages().coerceAtLeast(1)
         ridePage = ((ridePage + delta) % total + total) % total
         updateRidePageVisibility()
-        if (ridePage == total - 2 && currentSnap.isRecording) {
-            page3Track.update(
-                currentSnap.trackPreview,
-                currentSnap.powerSparkline,
-                cachedProfile.ftpWatts,
-                currentSnap.courseTrack,
-                currentSnap.offCourseMeters ?: 0.0,
-                powerLive = currentSnap.powerConnected,
-                route = currentSnap.route
-            )
-        } else if (ridePage == total - 1 && currentSnap.isRecording) {
-            page4Laps.update(recorder?.getLiveLapItems().orEmpty(), cachedProfile.ftpWatts)
-        }
     }
 
     private fun loadOrInitComputerProfiles() {
@@ -824,6 +918,8 @@ class HeadUnitActivity : AppCompatActivity() {
                 // without anyone asking; a discarded false start keeps it.
                 if (currentSnap.route?.id == store.selectedCourseId) store.selectedCourseId = null
                 recorder?.finishAndSaveRide(name, debrief, subtype)
+                // The file is on disk now: a linked phone fetches it straight away.
+                companionServer.notifyRideSaved()
                 // Land on the list with the new ride on top, not on whichever ride's detail
                 // page happened to be open before this one started.
                 activitiesView.backToList()
@@ -931,12 +1027,21 @@ class HeadUnitActivity : AppCompatActivity() {
                     isScanningSensors = true
                     lastScannedDevices = emptyList()
                     renderSensorsView(force = true)
-                    recorder?.bleSensors?.startScan { devices ->
-                        runOnUiThread {
-                            lastScannedDevices = devices
-                            if (isOnTab(MainTab.SENSORS)) renderSensorsView()
+                    recorder?.bleSensors?.startScan(
+                        onFound = { devices ->
+                            runOnUiThread {
+                                lastScannedDevices = devices
+                                if (isOnTab(MainTab.SENSORS)) renderSensorsView()
+                            }
+                        },
+                        // The scan stops itself after 40 s; the button must say so.
+                        onFinished = {
+                            runOnUiThread {
+                                isScanningSensors = false
+                                if (isOnTab(MainTab.SENSORS)) renderSensorsView(force = true)
+                            }
                         }
-                    }
+                    )
                 } else {
                     stopSensorsScan()
                     renderSensorsView(force = true)
@@ -1106,11 +1211,7 @@ class HeadUnitActivity : AppCompatActivity() {
         addTab("overview", NavIconView.Kind.OVERVIEW, "Overview") { selectMainTab(MainTab.OVERVIEW) }
         addTab("activities", NavIconView.Kind.ACTIVITIES, "Activities") { selectMainTab(MainTab.ACTIVITIES) }
         addTab("screens", NavIconView.Kind.SCREENS, "Screens") { selectMainTab(MainTab.SCREENS) }
-        addTab("trainer", NavIconView.Kind.TRAINER, "Trainer") {
-            val saved = store.loadTrainerLink()
-            if (saved != null) openTrainerRemote(saved.first, saved.second, saved.third)
-            else openTrainerRemote("https://app.formendurance.com", "", "")
-        }
+        addTab("trainer", NavIconView.Kind.TRAINER, "Trainer") { openTrainerTab() }
         addTab("sensors", NavIconView.Kind.SENSORS, "Sensors") { selectMainTab(MainTab.SENSORS) }
 
         bottomNavBar.addView(hairline)
@@ -1139,10 +1240,20 @@ class HeadUnitActivity : AppCompatActivity() {
      */
     private fun show(next: Screen) {
         val prev = screen
-        if (prev.keepsTrainerAlive && !next.keepsTrainerAlive) trainerRemote.stop()
+        if (prev.keepsTrainerAlive && !next.keepsTrainerAlive) {
+            trainerRemote.stop()
+            trainerLinked = false
+            uiHandler.removeCallbacks(trainerLookupTimeout)
+            if (wifiOnForTrainer) {
+                wifiOnForTrainer = false
+                WifiController.setWifiEnabled(this, false)
+            }
+        }
         if (next != Screen.Tab(MainTab.SENSORS)) stopSensorsScan()
         screen = next
 
+        // A change of screen counts as the rider's doing; leaving the HUD ends any dimming.
+        stepScreenPower(currentSnap, null, riderInput = true)
         updateKeepScreenOn()
         setQuickDrawerOpen(false)
 
@@ -1184,7 +1295,7 @@ class HeadUnitActivity : AppCompatActivity() {
             is Screen.Ride -> {
                 updateRidePageVisibility()
                 updateDrawerState()
-                if (currentSnap.isRecording) bindDynamicCells(currentSnap)
+                if (currentSnap.isRecording) renderRideHud(currentSnap)
             }
             is Screen.EditFieldsMidRide -> bindScreensEditor(midRide = true)
             is Screen.DjiSheet -> updateDjiSheetUi()
@@ -1654,6 +1765,7 @@ class HeadUnitActivity : AppCompatActivity() {
         pageHost.removeAllViews()
         dynamicPageViews.clear()
         dynamicBindings.clear()
+        dynamicBindingsByPage.clear()
 
         pageHost.addView(
             page0Workout,
@@ -1663,7 +1775,9 @@ class HeadUnitActivity : AppCompatActivity() {
         val profile = activeComputerProfile()
         for (rawPage in profile.pages) {
             val spec = rawPage.normalized()
+            val bindingsBefore = dynamicBindings.size
             val pageView = buildDynamicPageView(spec)
+            dynamicBindingsByPage += dynamicBindings.subList(bindingsBefore, dynamicBindings.size).toList()
             dynamicPageViews += pageView
             pageHost.addView(
                 pageView,
@@ -1684,7 +1798,6 @@ class HeadUnitActivity : AppCompatActivity() {
         if (ridePage >= total) ridePage = total - 1
         rebuildPageIndicatorPills()
         updateRidePageVisibility()
-        if (currentSnap.isRecording) bindDynamicCells(currentSnap)
     }
 
     private fun buildDynamicPageView(spec: ComputerPageSpec): LinearLayout {
@@ -2369,14 +2482,61 @@ class HeadUnitActivity : AppCompatActivity() {
         trainerView.addView(ctrlRow)
     }
 
+    /** A trainer session is running on this screen (not just the screen waiting for one). */
+    private var trainerLinked = false
+    /** Wi-Fi was off and the remote turned it on; it goes off again when the remote closes. */
+    private var wifiOnForTrainer = false
+    private val trainerLookupTimeout = Runnable { onNoTrainerRide(phoneSilent = true) }
+
+    /**
+     * Trainer tab: the phone knows whether a trainer ride is open on the web (it has the
+     * sign-in), so the unit asks it and opens the remote the moment it answers. No QR, no
+     * stale link from last week.
+     */
+    private fun openTrainerTab() {
+        if (currentSnap.isRecording) return
+        if (screen is Screen.TrainerRemote && trainerLinked) return
+        show(Screen.TrainerRemote)
+        askPhoneForTrainerRide()
+    }
+
+    private fun askPhoneForTrainerRide() {
+        uiHandler.removeCallbacks(trainerLookupTimeout)
+        if (companionServer.requestTrainerLookup()) {
+            trainerStatusText.text = "TRAINER · Looking for your trainer ride…"
+            uiHandler.postDelayed(trainerLookupTimeout, 8_000L)
+        } else {
+            trainerStatusText.text = "TRAINER · Open Form on your phone to find your trainer ride"
+        }
+    }
+
+    private fun onNoTrainerRide(phoneSilent: Boolean = false) {
+        uiHandler.removeCallbacks(trainerLookupTimeout)
+        if (screen !is Screen.TrainerRemote || trainerLinked) return
+        trainerStatusText.text = if (phoneSilent) {
+            "TRAINER · Your phone didn't answer. Open Form on it, then tap Trainer again"
+        } else {
+            "TRAINER · No trainer ride open. Start one on the web and it opens here"
+        }
+    }
+
     private fun openTrainerRemote(origin: String, code: String, secret: String) {
         // A trainer hand-off can arrive from the phone at any moment. It must not pull the
         // rider off a ride that is being recorded.
         if (currentSnap.isRecording) return
+        uiHandler.removeCallbacks(trainerLookupTimeout)
         show(Screen.TrainerRemote)
         if (code.isNotEmpty() && secret.isNotEmpty()) {
+            trainerLinked = true
             trainerStatusText.text = "TRAINER · Connecting ($code)…"
+            // The remote talks to the web: Wi-Fi on for as long as it is open, if it was off.
+            if (!WifiController.hasInternet(this) && !WifiController.isWifiEnabled(this)) {
+                wifiOnForTrainer = WifiController.setWifiEnabled(this, true)
+                if (wifiOnForTrainer) trainerStatusText.text = "TRAINER · Turning on Wi-Fi…"
+            }
             trainerRemote.start(origin, code, secret)
+            // A hand-off that arrives with the screen off must not start fetching until it is on again.
+            if (windowState == WindowState.Hidden) trainerRemote.suspendPolling()
         } else {
             trainerStatusText.text = "TRAINER · Scan trainer QR in Form Mobile to hand off"
         }
@@ -2531,11 +2691,18 @@ class HeadUnitActivity : AppCompatActivity() {
         page3Track.visibility = if (ridePage == total - 2) View.VISIBLE else View.GONE
         page4Laps.visibility = if (ridePage == total - 1) View.VISIBLE else View.GONE
         rebuildPageIndicatorPills()
+        // A page that has just come on show is filled in full now; later ticks only keep it fresh.
+        if (currentSnap.isRecording && screen is Screen.Ride) bindVisibleRidePage(currentSnap)
     }
 
     // ── Live Telemetry Rendering ──────────────────────────────────────────────
 
     private val clockFormat = SimpleDateFormat("HH:mm", Locale.US)
+
+    /** Sets the text only when it differs, so a steady value costs no layout pass. */
+    private fun setTextIfChanged(view: TextView, text: CharSequence) {
+        if (!view.text.contentEquals(text)) view.text = text
+    }
 
     private fun renderStatusBar() {
         val s = currentSnap
@@ -2547,32 +2714,33 @@ class HeadUnitActivity : AppCompatActivity() {
         val tokens = listOfNotNull(gpsTag, pwrTag, hrTag, radTag, "${s.batteryPercent}%").joinToString(" · ")
 
         if (s.isRecording && screen is Screen.Ride) {
+            val leftText: String
+            val leftColor: Int
             when {
-                s.isPaused -> {
-                    topBarLeftText.text = "PAUSED"
-                    topBarLeftText.setTextColor(FormTheme.WARN_AMBER)
-                }
-                s.autoPaused -> {
-                    topBarLeftText.text = "AUTO-PAUSED"
-                    topBarLeftText.setTextColor(FormTheme.WARN_AMBER)
-                }
-                else -> {
-                    topBarLeftText.text = "RECORDING"
-                    topBarLeftText.setTextColor(FormTheme.INK)
-                }
+                s.isPaused -> { leftText = "PAUSED"; leftColor = FormTheme.WARN_AMBER }
+                s.autoPaused -> { leftText = "AUTO-PAUSED"; leftColor = FormTheme.WARN_AMBER }
+                else -> { leftText = "RECORDING"; leftColor = FormTheme.INK }
             }
-            topBarLeftText.textSize = 10.5f
-            topBarLeftText.letterSpacing = 0.12f
-            topBarLeftText.typeface = FormTheme.fontBold
-            topBarRightText.text = tokens
+            setTextIfChanged(topBarLeftText, leftText)
+            topBarLeftText.setTextColor(leftColor)
+            if (statusBarLook != StatusBarLook.Ride) {
+                statusBarLook = StatusBarLook.Ride
+                topBarLeftText.textSize = 10.5f
+                topBarLeftText.letterSpacing = 0.12f
+                topBarLeftText.typeface = FormTheme.fontBold
+            }
+            setTextIfChanged(topBarRightText, tokens)
             topBarRightText.setTextColor(if (!s.gpsLocked) FormTheme.WARN_AMBER else FormTheme.MUTED)
         } else {
-            topBarLeftText.text = "$clock · $tokens"
+            setTextIfChanged(topBarLeftText, "$clock · $tokens")
             topBarLeftText.setTextColor(FormTheme.MUTED)
-            topBarLeftText.textSize = 11f
-            topBarLeftText.letterSpacing = 0.0f
-            topBarLeftText.typeface = FormTheme.fontMedium
-            topBarRightText.text = syncStatus
+            if (statusBarLook != StatusBarLook.Shell) {
+                statusBarLook = StatusBarLook.Shell
+                topBarLeftText.textSize = 11f
+                topBarLeftText.letterSpacing = 0.0f
+                topBarLeftText.typeface = FormTheme.fontMedium
+            }
+            setTextIfChanged(topBarRightText, syncStatus)
             topBarRightText.setTextColor(
                 if (syncStatus.contains("Connected", true) || syncStatus.contains("Synced", true)) {
                     FormTheme.ACCENT
@@ -2585,7 +2753,7 @@ class HeadUnitActivity : AppCompatActivity() {
         val dji = s.djiState
         if (dji.recording) {
             djiRecBadge.visibility = View.VISIBLE
-            djiRecBadge.text = "REC ${formatSec(dji.recordingSec)}"
+            setTextIfChanged(djiRecBadge, "REC ${formatSec(dji.recordingSec)}")
         } else {
             djiRecBadge.visibility = View.GONE
         }
@@ -2606,12 +2774,12 @@ class HeadUnitActivity : AppCompatActivity() {
             crash !is CrashAlert.None -> {
                 val who = cachedProfile.emergencyContactName ?: "EMERGENCY CONTACT"
                 climbBannerText.visibility = View.VISIBLE
-                climbBannerText.text = when (crash) {
+                setTextIfChanged(climbBannerText, when (crash) {
                     is CrashAlert.Countdown -> "CRASH · CALLING $who IN ${crash.secondsLeft}s · TAP CANCEL"
                     is CrashAlert.SosWaitingForPhone -> "SOS NOT SENT · NO PHONE LINKED · RETRYING · TAP TO STOP"
                     is CrashAlert.SosSent -> "SOS SENT TO $who · TAP TO DISMISS"
                     is CrashAlert.None -> ""
-                }
+                })
                 climbBannerText.setTextColor(FormTheme.WHITE)
                 climbBannerText.background = keyBg(FormTheme.ALERT_RED, FormTheme.ALERT_RED)
                 climbBannerText.setOnClickListener { recorder?.dismissAlerts() }
@@ -2621,14 +2789,14 @@ class HeadUnitActivity : AppCompatActivity() {
             }
             s.upcomingTurnText != null -> {
                 climbBannerText.visibility = View.VISIBLE
-                climbBannerText.text = "TURN · ${s.upcomingTurnText}"
+                setTextIfChanged(climbBannerText, "TURN · ${s.upcomingTurnText}")
                 climbBannerText.setTextColor(FormTheme.BLACK)
                 climbBannerText.background = keyBg(FormTheme.WHITE, FormTheme.WHITE)
                 climbBannerText.setOnClickListener(null)
             }
             s.fuelAlertMessage != null -> {
                 climbBannerText.visibility = View.VISIBLE
-                climbBannerText.text = "${s.fuelAlertMessage}  (TAP OK)"
+                setTextIfChanged(climbBannerText, "${s.fuelAlertMessage}  (TAP OK)")
                 climbBannerText.setTextColor(FormTheme.ACCENT)
                 climbBannerText.background = keyBg(FormTheme.BTN_BG, FormTheme.ACCENT)
                 climbBannerText.setOnClickListener { recorder?.dismissAlerts() }
@@ -2636,7 +2804,7 @@ class HeadUnitActivity : AppCompatActivity() {
             s.climbPro == null && s.isClimbing -> {
                 climbBannerText.visibility = View.VISIBLE
                 val gStr = s.gradePercent?.let { String.format(Locale.US, "%.1f%%", it) } ?: ""
-                climbBannerText.text = "CLIMB  +$gStr  ·  +${s.climbAscentM.toInt()} m  ·  VAM ${s.liveVamMph}"
+                setTextIfChanged(climbBannerText, "CLIMB  +$gStr  ·  +${s.climbAscentM.toInt()} m  ·  VAM ${s.liveVamMph}")
                 climbBannerText.setTextColor(FormTheme.ACCENT)
                 climbBannerText.background = keyBg(FormTheme.BTN_BG, FormTheme.ACCENT)
                 climbBannerText.setOnClickListener(null)
@@ -2648,9 +2816,9 @@ class HeadUnitActivity : AppCompatActivity() {
     }
 
     private fun renderSnapshot(s: LiveRideSnapshot) {
-        val wasRecording = currentSnap.isRecording
+        val prev = currentSnap
+        val wasRecording = prev.isRecording
         currentSnap = s
-        if (wasRecording != s.isRecording) updateKeepScreenOn()
         // A ride is running but the shell is showing: the activity was rebuilt under a live
         // recording. Go back to the HUD rather than offer "Start" on top of it.
         if (s.isRecording && !wasRecording && (screen is Screen.Tab || screen is Screen.Routes || screen is Screen.Wifi)) show(Screen.Ride)
@@ -2660,52 +2828,81 @@ class HeadUnitActivity : AppCompatActivity() {
             (screen is Screen.Ride || screen is Screen.EditFieldsMidRide || screen is Screen.PostRideSummary ||
                 screen is Screen.Routes)
         ) show(Screen.Tab(MainTab.OVERVIEW))
+
+        // Screen off or another app on top: nothing here can be seen, so only what has to go
+        // out regardless runs. onStart draws the latest snapshot in full.
+        if (windowState == WindowState.Hidden) {
+            if (s.isRecording) relayLiveTrack(s)
+            return
+        }
+
+        stepScreenPower(s, prev, riderInput = false)
+        if (wasRecording != s.isRecording) updateKeepScreenOn()
         renderStatusBar()
         radarOverlay.update(s.radarTargets, linked = s.radarConnected, riding = s.isRecording)
         renderAlertBanner(s)
 
         if (isOnTab(MainTab.SENSORS)) renderSensorsView()
         if (screen is Screen.DjiSheet) updateDjiSheetUi()
-        if (quickDrawerOpen) updateDrawerState()
         if (!s.isRecording) return
 
-        val profile = cachedProfile
+        relayLiveTrack(s)
+        // The HUD views are GONE on every other screen: nothing to update there. Entering the
+        // HUD draws it in full.
+        if (screen is Screen.Ride) renderRideHud(s)
+    }
 
+    /** Everything on the ride HUD that follows the snapshot. Only called while the HUD is showing. */
+    private fun renderRideHud(s: LiveRideSnapshot) {
+        val profile = cachedProfile
         // 3dp Restrained Semantic Power Zone Bar
         val pwr = s.power3sWatts ?: s.powerWatts
-        val wp = s.workoutProgress
-        val cur = wp?.current
+        val cur = s.workoutProgress?.current
         rideZoneBar.setBackgroundColor(zoneBarColor(pwr, profile.ftpWatts, cur?.targetMinWatts, cur?.targetMaxWatts))
 
-        // Page 0: Arc Gauge + Workout
-        stepLabelText.text = cur?.label ?: if (s.autoPaused) "AUTO-PAUSED" else "FREE RIDE"
-        stepTimerText.text = formatSec(wp?.stepRemainingSec ?: s.movingSec)
-        nextStepText.text = wp?.next?.let { "NEXT: ${it.label} (${formatSec(it.durationSec)} @ ${it.targetLabel})" }
-            ?: if (s.autoPaused) "Auto-paused — resume pedaling" else "Lap ${s.lapCount}"
+        bindVisibleRidePage(s)
 
-        powerArcGauge.update(pwr, profile.ftpWatts, cur?.targetMinWatts, cur?.targetMaxWatts, s.wPerKg)
-        if (wp != null) {
-            rideGraphView.visibility = View.VISIBLE
-            rideGraphView.update(wp.intervals, wp.totalElapsedSec, profile.ftpWatts, emptyList())
+        // Update minimal gloved bottom bar for Recording vs Paused state
+        // The left key's look follows its label, so it is rebuilt only when the label changes.
+        if (s.isPaused) {
+            if (!rideLeftBtn.text.contentEquals("Finish")) {
+                rideLeftBtn.text = "Finish"
+                rideLeftBtn.setTextColor(FormTheme.SUCCESS_TEXT)
+                rideLeftBtn.background = keyBg(FormTheme.SUCCESS_BG, FormTheme.SUCCESS_BORDER, radiusDp = 10)
+            }
+            setTextIfChanged(rideRightBtn, "Resume")
         } else {
-            rideGraphView.visibility = View.GONE
+            if (!rideLeftBtn.text.contentEquals("Lap")) {
+                rideLeftBtn.text = "Lap"
+                rideLeftBtn.setTextColor(FormTheme.INK)
+                rideLeftBtn.background = keyBg(FormTheme.BTN_BG, FormTheme.BTN_BORDER, radiusDp = 10)
+            }
+            setTextIfChanged(rideRightBtn, "Pause")
         }
-        miniFooterText.text = String.format(
-            Locale.US,
-            "%.1f km/h  ·  %s bpm  ·  %s rpm  ·  %.1f km",
-            s.speedKmh,
-            s.heartRateBpm?.toString() ?: "—",
-            s.cadenceRpm?.toString() ?: "—",
-            s.distanceM / 1000.0
+        refreshDrawerIfChanged(s)
+    }
+
+    /** The drawer and the "More" dot only change with these inputs; redraw them only then. */
+    private fun refreshDrawerIfChanged(s: LiveRideSnapshot) {
+        val key = DrawerKey(
+            live = liveTrackEnabled,
+            phone = companionServer.isPhoneConnected,
+            dji = s.djiState,
+            route = s.route,
+            paused = s.isPaused
         )
+        if (key == lastDrawerKey) return
+        lastDrawerKey = key
+        updateDrawerState()
+    }
 
-        // Pages 1..N: Dynamic Custom Pages (Numeric + Live Graphs)
-        bindDynamicCells(s)
-
-        // Map Page & Last Page (Laps)
+    /** Fills in the one ride page the rider can see; the others are GONE and are bound when they appear. */
+    private fun bindVisibleRidePage(s: LiveRideSnapshot) {
+        val profile = cachedProfile
         val totalPages = totalRidePages()
-        if (ridePage == totalPages - 2) {
-            page3Track.update(
+        when {
+            ridePage == 0 -> bindWorkoutPage(s)
+            ridePage == totalPages - 2 -> page3Track.update(
                 s.trackPreview,
                 s.powerSparkline,
                 profile.ftpWatts,
@@ -2714,11 +2911,46 @@ class HeadUnitActivity : AppCompatActivity() {
                 powerLive = s.powerConnected,
                 route = s.route
             )
-        } else if (ridePage == totalPages - 1) {
-            page4Laps.update(recorder?.getLiveLapItems().orEmpty(), profile.ftpWatts)
+            ridePage == totalPages - 1 -> page4Laps.update(recorder?.getLiveLapItems().orEmpty(), profile.ftpWatts)
+            else -> bindDynamicCells(s)
         }
+    }
 
-        // Relay Form Live Track telemetry over BLE every 5s when phone is connected
+    /** Page 0: arc gauge and workout. */
+    private fun bindWorkoutPage(s: LiveRideSnapshot) {
+        val profile = cachedProfile
+        val pwr = s.power3sWatts ?: s.powerWatts
+        val wp = s.workoutProgress
+        val cur = wp?.current
+
+        setTextIfChanged(stepLabelText, cur?.label ?: if (s.autoPaused) "AUTO-PAUSED" else "FREE RIDE")
+        setTextIfChanged(stepTimerText, formatSec(wp?.stepRemainingSec ?: s.movingSec))
+        val next = wp?.next?.let { "NEXT: ${it.label} (${formatSec(it.durationSec)} @ ${it.targetLabel})" }
+            ?: if (s.autoPaused) "Auto-paused — resume pedaling" else "Lap ${s.lapCount}"
+        setTextIfChanged(nextStepText, next)
+
+        powerArcGauge.update(pwr, profile.ftpWatts, cur?.targetMinWatts, cur?.targetMaxWatts, s.wPerKg)
+        if (wp != null) {
+            rideGraphView.visibility = View.VISIBLE
+            rideGraphView.update(wp.intervals, wp.totalElapsedSec, profile.ftpWatts, emptyList())
+        } else {
+            rideGraphView.visibility = View.GONE
+        }
+        setTextIfChanged(
+            miniFooterText,
+            String.format(
+                Locale.US,
+                "%.1f km/h  ·  %s bpm  ·  %s rpm  ·  %.1f km",
+                s.speedKmh,
+                s.heartRateBpm?.toString() ?: "—",
+                s.cadenceRpm?.toString() ?: "—",
+                s.distanceM / 1000.0
+            )
+        )
+    }
+
+    /** Relays Form Live Track telemetry over BLE every 5 s when a phone is connected. Runs even with the screen off. */
+    private fun relayLiveTrack(s: LiveRideSnapshot) {
         if (liveTrackEnabled && companionServer.isPhoneConnected && s.movingSec != lastLiveRelaySec && s.movingSec % 5 == 0) {
             lastLiveRelaySec = s.movingSec
             val lastPt = s.trackPreview.lastOrNull()
@@ -2740,32 +2972,21 @@ class HeadUnitActivity : AppCompatActivity() {
                 }
             )
         }
-
-        // Update minimal gloved bottom bar for Recording vs Paused state
-        if (s.isPaused) {
-            rideLeftBtn.text = "Finish"
-            rideLeftBtn.setTextColor(FormTheme.SUCCESS_TEXT)
-            rideLeftBtn.background = keyBg(FormTheme.SUCCESS_BG, FormTheme.SUCCESS_BORDER, radiusDp = 10)
-            rideRightBtn.text = "Resume"
-        } else {
-            rideLeftBtn.text = "Lap"
-            rideLeftBtn.setTextColor(FormTheme.INK)
-            rideLeftBtn.background = keyBg(FormTheme.BTN_BG, FormTheme.BTN_BORDER, radiusDp = 10)
-            rideRightBtn.text = "Pause"
-        }
-        updateDrawerState()
     }
 
     private fun bindDynamicCells(s: LiveRideSnapshot) {
         val wp = s.workoutProgress
         val ftp = cachedProfile.ftpWatts
-        for (binding in dynamicBindings) {
+        // Ride pages 1..N are the custom pages; only the one on show is touched.
+        val bindings = dynamicBindingsByPage.getOrNull(ridePage - 1) ?: return
+        for (binding in bindings) {
             when (binding) {
                 is DynamicCellBinding.Metric -> {
                     val value = formatRichFieldValue(binding.fieldId, s)
                     val missing = value == "—"
-                    binding.valueView.text = value
-                    binding.unitView?.visibility = if (missing) View.GONE else View.VISIBLE
+                    setTextIfChanged(binding.valueView, value)
+                    val unitVis = if (missing) View.GONE else View.VISIBLE
+                    if (binding.unitView?.visibility != unitVis) binding.unitView?.visibility = unitVis
                     binding.valueView.setTextColor(
                         when {
                             missing -> FormTheme.DIM
@@ -2795,7 +3016,7 @@ class HeadUnitActivity : AppCompatActivity() {
                     }
                 }
                 is DynamicCellBinding.WorkoutMiniGraph -> {
-                    binding.titleView.text = wp?.current?.label?.uppercase(Locale.US) ?: "WORKOUT · FREE RIDE"
+                    setTextIfChanged(binding.titleView, wp?.current?.label?.uppercase(Locale.US) ?: "WORKOUT · FREE RIDE")
                     binding.graphView.update(
                         wp?.intervals ?: emptyList(),
                         wp?.totalElapsedSec ?: 0,
@@ -3004,3 +3225,14 @@ class HeadUnitActivity : AppCompatActivity() {
         }
     }
 }
+
+/** Speed above which the rider counts as moving, in metres per second. */
+private const val MOVING_SPEED_MPS = 1.5
+/** Stopped on a ride that is still recording: dim after this long. */
+private const val DIM_AFTER_STILL_MS = 90_000L
+/** Paused by the rider or by auto-pause: dim after this long. */
+private const val DIM_AFTER_PAUSED_MS = 30_000L
+/** Dimmed for this long, then let the system turn the screen off. */
+private const val RELEASE_AFTER_DIMMED_MS = 180_000L
+/** Window brightness while dimmed: close to black on OLED, still faintly readable. */
+private const val DIM_BRIGHTNESS = 0.05f

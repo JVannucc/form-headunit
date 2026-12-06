@@ -33,7 +33,25 @@ class ClimbProEngine {
 
     private var source: Source = Source.None
     private var climbs: List<CourseClimb> = emptyList()
-    private var freerideLibrary: List<SyncedCourse> = emptyList()
+    /**
+     * One synced route prepared for the Freeride scan, so a tick does not re-run climb detection
+     * on every route: its climbs, the point where each climb starts (null when it has no GPS
+     * point) and a box around those start points, widened by the pick-up radius.
+     */
+    private class FreerideEntry(
+        val course: SyncedCourse,
+        val climbs: List<CourseClimb>,
+        val basePoints: List<CoursePoint?>,
+        val minLat: Double, val maxLat: Double, val minLon: Double, val maxLon: Double
+    ) {
+        val hasBase: Boolean get() = minLat <= maxLat
+    }
+
+    private var freerideLibrary: List<FreerideEntry> = emptyList()
+    /** Ticks left before the Freeride scan runs again; it only needs to run every few seconds. */
+    private var freerideScanWait = 0
+    /** Profile slice of each climb of the followed route, built the first time it is needed. */
+    private var climbSlices: Array<List<CoursePoint>?> = emptyArray()
     /** Index of the route segment (point i to i+1) the rider was last matched to. */
     private var lastMatchedIdx: Int = 0
     /** Seconds in a row the rider has been further than [OFF_COURSE_M] from the route. */
@@ -58,7 +76,25 @@ class ClimbProEngine {
 
     /** Indexes all synced GPX routes / regional climb packs for automatic Freeride ClimbPro (no GPX needed). */
     fun loadFreerideLibrary(courses: List<SyncedCourse>) {
-        freerideLibrary = courses
+        freerideScanWait = 0
+        freerideLibrary = courses.map { course ->
+            val cls = climbsFor(course)
+            val bases = cls.map { cl ->
+                course.profile.firstOrNull { it.distanceM >= cl.startM && it.lat != null && it.lon != null }
+            }
+            var minLat = Double.POSITIVE_INFINITY; var maxLat = Double.NEGATIVE_INFINITY
+            var minLon = Double.POSITIVE_INFINITY; var maxLon = Double.NEGATIVE_INFINITY
+            for (b in bases) {
+                if (b == null) continue
+                val la = b.lat ?: continue
+                val lo = b.lon ?: continue
+                if (la < minLat) minLat = la
+                if (la > maxLat) maxLat = la
+                if (lo < minLon) minLon = lo
+                if (lo > maxLon) maxLon = lo
+            }
+            FreerideEntry(course, cls, bases, minLat, maxLat, minLon, maxLon)
+        }
     }
 
     fun loadCourse(next: SyncedCourse?) {
@@ -75,6 +111,7 @@ class ClimbProEngine {
         offCourseMeters = null
         val c = next.courseOrNull
         climbs = if (c == null) emptyList() else climbsFor(c)
+        climbSlices = arrayOfNulls(climbs.size)
     }
 
     private class Match(val segIdx: Int, val alongM: Double, val distM: Double)
@@ -110,21 +147,38 @@ class ClimbProEngine {
         return best
     }
 
+    /**
+     * Freeride ClimbPro: auto-attach any known regional route if rider passes within 180 m of a climb base.
+     * A route whose climb-start box (widened past 180 m) does not hold the rider is skipped without
+     * measuring anything; the exact distance is only taken for routes that pass that cheap test.
+     */
+    private fun scanFreeride(lat: Double, lon: Double) {
+        val latMargin = 0.002
+        val lonMargin = 0.0025 / max(0.1, kotlin.math.cos(Math.toRadians(lat)))
+        val res = FloatArray(1)
+        for (entry in freerideLibrary) {
+            if (!entry.hasBase) continue
+            if (lat < entry.minLat - latMargin || lat > entry.maxLat + latMargin) continue
+            if (lon < entry.minLon - lonMargin || lon > entry.maxLon + lonMargin) continue
+            for (basePt in entry.basePoints) {
+                if (basePt == null) continue
+                Location.distanceBetween(lat, lon, basePt.lat!!, basePt.lon!!, res)
+                if (res[0] <= 180f) {
+                    follow(Source.Freeride(entry.course.copy(climbs = entry.climbs)))
+                    return
+                }
+            }
+        }
+    }
+
     /** Matches live GPS (lat, lon) onto the loaded GPX course, or auto-detects nearby Freeride climbs. */
     fun updatePosition(lat: Double?, lon: Double?, fallbackDistanceM: Double): ClimbProState? {
         if (source is Source.None && lat != null && lon != null && freerideLibrary.isNotEmpty()) {
-            // Freeride ClimbPro: auto-attach any known regional route if rider passes within 180 m of a climb base
-            val res = FloatArray(1)
-            search@ for (candidate in freerideLibrary) {
-                val candClimbs = climbsFor(candidate)
-                for (cl in candClimbs) {
-                    val basePt = candidate.profile.firstOrNull { it.distanceM >= cl.startM && it.lat != null && it.lon != null } ?: continue
-                    Location.distanceBetween(lat, lon, basePt.lat!!, basePt.lon!!, res)
-                    if (res[0] <= 180f) {
-                        follow(Source.Freeride(candidate.copy(climbs = candClimbs)))
-                        break@search
-                    }
-                }
+            if (freerideScanWait > 0) {
+                freerideScanWait--
+            } else {
+                freerideScanWait = FREERIDE_SCAN_EVERY_SEC - 1
+                scanFreeride(lat, lon)
             }
         }
         val c = source.courseOrNull ?: return null
@@ -179,7 +233,8 @@ class ClimbProEngine {
             val active = courseDistM >= cl.startM && courseDistM <= cl.endM
             val approaching = !active && cl.startM > courseDistM && (cl.startM - courseDistM) <= 600.0
             if (active || approaching) {
-                val slice = pts.filter { it.distanceM in (cl.startM - 40.0)..(cl.endM + 40.0) }
+                val slice = climbSlices[i] ?: pts.filter { it.distanceM in (cl.startM - 40.0)..(cl.endM + 40.0) }
+                    .also { climbSlices[i] = it }
                 val distRem = if (active) max(0.0, cl.endM - courseDistM) else cl.lengthM
                 val prog = if (active && cl.lengthM > 0) {
                     ((courseDistM - cl.startM) / cl.lengthM).toFloat().coerceIn(0f, 1f)
@@ -216,6 +271,7 @@ class ClimbProEngine {
         private const val OFF_COURSE_M = 75.0
         private const val REACQUIRE_EVERY_SEC = 5
         private const val FREERIDE_DETACH_SEC = 60
+        private const val FREERIDE_SCAN_EVERY_SEC = 3
 
         /**
          * The climbs on a route, in riding order: the ones it was synced with, or else the ones

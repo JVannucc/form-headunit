@@ -47,8 +47,10 @@ class ClimbProView(context: Context) : View(context) {
     }
 
     fun update(next: ClimbProState?) {
-        state = next
         visibility = if (next != null) VISIBLE else GONE
+        // The service sends a fresh state every second; most of them repeat the last one.
+        if (next == state) return
+        state = next
         if (next != null) invalidate()
     }
 

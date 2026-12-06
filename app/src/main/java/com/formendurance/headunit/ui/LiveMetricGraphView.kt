@@ -146,11 +146,25 @@ class LiveMetricGraphView(
         customLabel: String? = null,
         sensorConnected: Boolean? = null
     ) {
+        val valueText = currentValue?.toString() ?: "—"
+        val live = sensorConnected ?: (currentValue != null)
+        var same = kind == metricKind && labelOverride == customLabel && currentValueText == valueText &&
+            sensorLive == live && samples.size == values.size
+        if (same) {
+            for (i in values.indices) {
+                if (samples[i] != values[i].toFloat()) { same = false; break }
+            }
+        }
+        // The series scrolls by a sample a second, but a flat stretch (coasting, a held
+        // target) repeats exactly: then there is nothing new to draw.
+        if (same) return
         kind = metricKind
         labelOverride = customLabel
-        samples = FloatArray(values.size) { values[it].toFloat() }
-        currentValueText = currentValue?.toString() ?: "—"
-        sensorLive = sensorConnected ?: (currentValue != null)
+        // The same array is refilled, so a steady stream of updates allocates nothing.
+        if (samples.size != values.size) samples = FloatArray(values.size)
+        for (i in values.indices) samples[i] = values[i].toFloat()
+        currentValueText = valueText
+        sensorLive = live
         invalidate()
     }
 
@@ -162,11 +176,17 @@ class LiveMetricGraphView(
         customLabel: String? = null,
         sensorConnected: Boolean? = null
     ) {
+        val valueText = currentValue?.toInt()?.toString() ?: "—"
+        val live = sensorConnected ?: (currentValue != null)
+        if (kind == metricKind && labelOverride == customLabel && currentValueText == valueText &&
+            sensorLive == live && samples.contentEquals(values)
+        ) return
         kind = metricKind
         labelOverride = customLabel
-        samples = values.copyOf()
-        currentValueText = currentValue?.toInt()?.toString() ?: "—"
-        sensorLive = sensorConnected ?: (currentValue != null)
+        if (samples.size != values.size) samples = FloatArray(values.size)
+        values.copyInto(samples)
+        currentValueText = valueText
+        sensorLive = live
         invalidate()
     }
 

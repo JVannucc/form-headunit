@@ -12,8 +12,8 @@ android {
         // Supports Galaxy S8 (API 28), S9 (API 29), Pixel 3 (API 31), Pixel 7/Pro (API 34+)
         minSdk = 28
         targetSdk = 34
-        versionCode = 14
-        versionName = "1.0.12"
+        versionCode = 15
+        versionName = "1.0.13"
     }
 
     // Release signing. The key never lives in the repository: it comes from the environment

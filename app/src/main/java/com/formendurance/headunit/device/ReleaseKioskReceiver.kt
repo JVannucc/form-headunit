@@ -34,6 +34,9 @@ class ReleaseKioskReceiver : BroadcastReceiver() {
             return
         }
         val admin = ComponentName(context, HeadUnitDeviceAdminReceiver::class.java)
+        // Put the power settings back while the app can still write them (it cannot once it is
+        // no longer Device Owner and the screen-timeout change is a Device Owner call).
+        PowerPolicy.release(context)
         runCatching { dpm.setKeyguardDisabled(admin, false) }
         runCatching { dpm.setLockTaskPackages(admin, emptyArray()) }
         @Suppress("DEPRECATION")

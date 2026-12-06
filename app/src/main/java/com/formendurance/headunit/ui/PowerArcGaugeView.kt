@@ -65,8 +65,14 @@ class PowerArcGaugeView(context: Context) : View(context) {
     }
 
     fun update(livePower: Int?, ftpWatts: Int, targetMin: Int?, targetMax: Int?, wPerKg: Double?) {
+        val ftp = ftpWatts.coerceAtLeast(100)
+        // The same reading arrives every second while the rider coasts or holds a target:
+        // nothing to redraw then.
+        if (this.livePower == livePower && this.ftpWatts == ftp && this.targetMin == targetMin &&
+            this.targetMax == targetMax && this.wPerKg == wPerKg
+        ) return
         this.livePower = livePower
-        this.ftpWatts = ftpWatts.coerceAtLeast(100)
+        this.ftpWatts = ftp
         this.targetMin = targetMin
         this.targetMax = targetMax
         this.wPerKg = wPerKg

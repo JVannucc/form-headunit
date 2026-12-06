@@ -49,6 +49,9 @@ class DjiActionRemote(
 
         private const val SOF: Byte = 0xAA.toByte()
 
+        /** Failed connection attempts (about 4 minutes of back-off) before the link goes idle. */
+        private const val MAX_RETRIES = 10
+
         // R-SDK CmdType flags
         private const val CMD_NO_RESPONSE: Byte = 0x00
         private const val CMD_RESPONSE_OR_NOT: Byte = 0x01
@@ -113,13 +116,15 @@ class DjiActionRemote(
         ) : Link()
         /** Pairing was declined on the camera. Stays here until [connect] is called again. */
         data class Rejected(val address: String) : Link()
+        /** Camera never answered after [MAX_RETRIES] tries. Idle (no radio) until [resumeRetries] or [connect]. */
+        data class GaveUp(val address: String) : Link()
 
         val gattOrNull: BluetoothGatt?
             get() = when (this) {
                 is Connecting -> gatt
                 is Pairing -> gatt
                 is Ready -> gatt
-                is Off, is WaitingToRetry, is Rejected -> null
+                is Off, is WaitingToRetry, is Rejected, is GaveUp -> null
             }
     }
 
@@ -148,7 +153,7 @@ class DjiActionRemote(
             is Link.Ready -> current.address == address
             is Link.Connecting -> current.address == address && !immediate
             is Link.WaitingToRetry -> current.address == address && !immediate
-            is Link.Off, is Link.Rejected -> false
+            is Link.Off, is Link.Rejected, is Link.GaveUp -> false
         }
         // Asking again for the camera we are already linked to must not drop and re-pair it.
         if (alreadyOnIt) return
@@ -202,14 +207,26 @@ class DjiActionRemote(
         )
     }
 
+    /** Starts trying again after the link gave up (wake from standby, ride start). No-op otherwise. */
+    fun resumeRetries() {
+        val l = link as? Link.GaveUp ?: return
+        openGatt(l.address, attempt = 0, autoConnect = true)
+    }
+
     private fun scheduleRetry(address: String, attempt: Int) {
+        // A camera that is off or out of range would otherwise keep the radio scanning forever.
+        if (attempt >= MAX_RETRIES) {
+            moveTo(Link.GaveUp(address))
+            updateState(state.copy(connected = false, recording = false, statusText = "Camera not found"))
+            return
+        }
         val delayMs = when (attempt) {
             0 -> 2_000L
             1 -> 5_000L
             2 -> 12_000L
             else -> 30_000L
         }
-        val retry = Runnable { openGatt(address, (attempt + 1).coerceAtMost(4), autoConnect = true) }
+        val retry = Runnable { openGatt(address, attempt + 1, autoConnect = true) }
         moveTo(Link.WaitingToRetry(address, attempt, retry))
         handler.postDelayed(retry, delayMs)
     }
@@ -315,12 +332,12 @@ class DjiActionRemote(
     }
 
     /**
-     * Called by the 1 Hz ride loop to keep the clip timer ticking between status pushes.
+     * Called by the ride loop (every [seconds] seconds) to keep the clip timer ticking between status pushes.
      * Updates [state] without notifying: the ride loop publishes its own snapshot right after.
      */
-    fun tickOneSecond() {
+    fun tickOneSecond(seconds: Int = 1) {
         if (isReady && state.recording) {
-            state = state.copy(recordingSec = state.recordingSec + 1)
+            state = state.copy(recordingSec = state.recordingSec + seconds)
         }
     }
 
@@ -523,7 +540,7 @@ class DjiActionRemote(
             when (val l = link) {
                 is Link.Ready -> Unit
                 is Link.Pairing -> moveTo(Link.Ready(l.address, l.gatt, l.write ?: return))
-                is Link.Off, is Link.Connecting, is Link.WaitingToRetry, is Link.Rejected -> return
+                is Link.Off, is Link.Connecting, is Link.WaitingToRetry, is Link.Rejected, is Link.GaveUp -> return
             }
             val camMode = data[0].toInt() and 0xFF
             val camStatus = data[1].toInt() and 0xFF
@@ -604,7 +621,7 @@ class DjiActionRemote(
         val (gatt, ch) = when (val l = link) {
             is Link.Ready -> l.gatt to l.write
             is Link.Pairing -> l.gatt to (l.write ?: return)
-            is Link.Off, is Link.Connecting, is Link.WaitingToRetry, is Link.Rejected -> {
+            is Link.Off, is Link.Connecting, is Link.WaitingToRetry, is Link.Rejected, is Link.GaveUp -> {
                 txQueue.clear()
                 return
             }

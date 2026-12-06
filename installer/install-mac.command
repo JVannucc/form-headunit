@@ -7,7 +7,7 @@
 # Environment:
 #   ANDROID_SERIAL          which phone to set up, when more than one is plugged in
 #   FORM_ASSUME_YES=1       skip the "is this the right phone?" question (scripted use)
-#   FORM_SCREEN_TIMEOUT_MS  screen-off timeout to set (default 60000)
+#   FORM_SCREEN_TIMEOUT_MS  screen-off timeout to set (default 30000)
 #   FORM_HEADUNIT_APK_URL   where to download the APK from if none is beside this script
 # ==============================================================================
 
@@ -18,7 +18,7 @@ TOOLS_DIR="$SCRIPT_DIR/.tools"
 PKG="com.formendurance.headunit"
 ADMIN="$PKG/.ui.HeadUnitDeviceAdminReceiver"
 RELEASE_APK_URL="${FORM_HEADUNIT_APK_URL:-https://github.com/JVannucc/form-headunit/releases/latest/download/form-headunit.apk}"
-SCREEN_TIMEOUT_MS="${FORM_SCREEN_TIMEOUT_MS:-60000}"
+SCREEN_TIMEOUT_MS="${FORM_SCREEN_TIMEOUT_MS:-30000}"
 
 fail() {
   echo ""
@@ -98,6 +98,8 @@ fi
 SERIAL="$("$ADB_BIN" get-serialno | tr -d '\r')"
 MODEL="$("$ADB_BIN" shell getprop ro.product.model | tr -d '\r')"
 ANDROID_VER="$("$ADB_BIN" shell getprop ro.build.version.release | tr -d '\r')"
+SDK_INT="$("$ADB_BIN" shell getprop ro.build.version.sdk | tr -d '\r')"
+[[ "$SDK_INT" =~ ^[0-9]+$ ]] || SDK_INT=0
 echo ""
 echo "  ✓ Connected: $MODEL (Android $ANDROID_VER, serial $SERIAL)"
 echo ""
@@ -146,6 +148,34 @@ fi
 "$ADB_BIN" shell settings put global animator_duration_scale 0
 "$ADB_BIN" shell settings put system screen_off_timeout "$SCREEN_TIMEOUT_MS"
 
+# Idle battery: the same settings the app re-applies to itself at every start (device/PowerPolicy.kt),
+# set here too so they hold before the app first runs. All best effort: a phone that lacks one
+# of them must not stop the install.
+"$ADB_BIN" shell pm grant "$PKG" android.permission.WRITE_SECURE_SETTINGS >/dev/null 2>&1 || true
+"$ADB_BIN" shell appops set "$PKG" WRITE_SETTINGS allow >/dev/null 2>&1 || true
+for kv in \
+  global:automatic_power_save_mode=0 global:low_power_trigger_level=0 \
+  global:wifi_scan_always_enabled=0 global:ble_scan_always_enabled=0 global:wifi_wakeup_enabled=0 \
+  global:network_recommendations_enabled=0 global:mobile_data_always_on=0 \
+  global:adaptive_battery_management_enabled=0 \
+  secure:doze_enabled=0 secure:doze_pulse_on_pick_up=0 secure:doze_pulse_on_double_tap=0 \
+  secure:doze_tap_gesture=0 secure:doze_wake_screen_gesture=0 secure:wake_gesture_enabled=0 \
+  secure:screensaver_enabled=0 secure:camera_double_tap_power_gesture_disabled=1 \
+  system:peak_refresh_rate=60.0 system:min_refresh_rate=60.0 \
+  system:haptic_feedback_enabled=0 system:sound_effects_enabled=0; do
+  scope="${kv%%:*}"; pair="${kv#*:}"
+  "$ADB_BIN" shell settings put "$scope" "${pair%%=*}" "${pair#*=}" >/dev/null 2>&1 || true
+done
+# Battery Saver must not switch GPS off when the screen is off mid-ride.
+"$ADB_BIN" shell settings put global battery_saver_constants "location_mode=0" >/dev/null 2>&1 || true
+# The app uses GPS only; Android 9 and older have a GPS-only location mode (later versions ignore it).
+if [[ "$SDK_INT" -gt 0 && "$SDK_INT" -le 28 ]]; then
+  "$ADB_BIN" shell settings put secure location_mode 1 >/dev/null 2>&1 || true
+fi
+"$ADB_BIN" shell svc nfc disable >/dev/null 2>&1 || true
+# Nothing else turns Bluetooth on, and the sensors need it.
+"$ADB_BIN" shell svc bluetooth enable >/dev/null 2>&1 || "$ADB_BIN" shell cmd bluetooth_manager enable >/dev/null 2>&1 || true
+
 # 7. Form look for everything Android itself draws (power menu, volume panel, Wi-Fi panel):
 #    dark system theme, no always-on clock, no stock lock screen.
 echo "==> [4/7] Styling the system to match Form (dark theme, no lock screen)..."
@@ -168,6 +198,15 @@ BLOAT_PKGS=(
   com.android.vending com.google.android.gms com.google.android.gsf
   com.samsung.android.bixby.agent com.samsung.android.app.spage
   com.samsung.android.messaging com.samsung.android.dialer com.sec.android.app.sbrowser
+  com.google.android.as com.google.android.partnersetup com.google.android.onetimeinitializer
+  com.google.android.feedback com.google.android.syncadapters.contacts
+  com.google.android.syncadapters.calendar com.google.android.printservice.recommendation
+  com.google.android.apps.customization.pixel
+  com.samsung.android.game.gos com.samsung.android.game.gametools com.samsung.android.game.gamehome
+  com.samsung.android.app.cocktailbarservice com.samsung.android.scloud
+  com.samsung.android.bixby.service com.samsung.android.bixby.wakeup
+  com.samsung.android.visionintelligence com.samsung.android.app.aodservice
+  com.samsung.android.rubin.app
 )
 DISABLED_COUNT=0
 for p in "${BLOAT_PKGS[@]}"; do
@@ -201,6 +240,11 @@ else
   echo "  Form Head Unit runs, but it is not a kiosk and CANNOT update itself:"
   echo "  every firmware update will need this cable again."
   echo "  To fix: Settings -> Passwords & accounts -> remove every account, then re-run."
+fi
+if [[ "$SDK_INT" -gt 0 && "$SDK_INT" -lt 30 ]]; then
+  echo ""
+  echo "  >> RESTART THE PHONE ONCE NOW (hold Power, tap Restart): on Android 9 and 10"
+  echo "     airplane mode only takes effect after a restart."
 fi
 echo "  Unplug USB-C and open Form Mobile -> Devices -> Sync Head Unit."
 echo "================================================================"

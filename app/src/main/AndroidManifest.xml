@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- GPS + Barometer + BLE (Zero Google Play Services required) -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
@@ -29,6 +30,9 @@
     <!-- Dedicated (Device Owner) units only: sets the Form wallpaper, which Android 12+ also
          uses to colour its own surfaces (power menu, volume panel, Wi-Fi panel). -->
     <uses-permission android:name="android.permission.SET_WALLPAPER" />
+    <!-- Granted by the installer over adb so PowerPolicy can turn off battery-costly phone settings. -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" tools:ignore="ProtectedPermissions" />
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
     <uses-feature android:name="android.hardware.location.gps" android:required="true" />

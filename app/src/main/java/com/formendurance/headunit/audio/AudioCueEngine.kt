@@ -7,6 +7,8 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.ToneGenerator
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import java.util.concurrent.atomic.AtomicBoolean
@@ -23,6 +25,10 @@ class AudioCueEngine(context: Context) {
     private var toneGen: ToneGenerator? = null
     private var released = false
     private val bellPlaying = AtomicBoolean(false)
+    private val handler = Handler(Looper.getMainLooper())
+    // A held ToneGenerator keeps an audio track open for the life of the service. Cues are rare,
+    // so drop it a few seconds after the last one and make a fresh one on the next cue.
+    private val idleRelease = Runnable { releaseIdle() }
 
     var muted: Boolean = false
 
@@ -42,7 +48,18 @@ class AudioCueEngine(context: Context) {
         if (!played) {
             runCatching { gen.release() }
             toneGen = null
+        } else {
+            handler.removeCallbacks(idleRelease)
+            handler.postDelayed(idleRelease, IDLE_RELEASE_MS)
         }
+    }
+
+    /** Frees the tone generator if one is held; the next cue makes a new one. Cues still work. */
+    @Synchronized
+    fun releaseIdle() {
+        handler.removeCallbacks(idleRelease)
+        runCatching { toneGen?.release() }
+        toneGen = null
     }
 
     /** 3-2-1 countdown chirp before an interval change. */
@@ -172,7 +189,12 @@ class AudioCueEngine(context: Context) {
     @Synchronized
     fun release() {
         released = true
+        handler.removeCallbacks(idleRelease)
         runCatching { toneGen?.release() }
         toneGen = null
+    }
+
+    private companion object {
+        const val IDLE_RELEASE_MS = 5_000L
     }
 }

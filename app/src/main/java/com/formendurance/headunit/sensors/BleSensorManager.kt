@@ -56,6 +56,13 @@ class BleSensorManager(private val context: Context) {
         // DJI Osmo Action 4 / 5 Pro BLE service & manufacturer ID (0x08AA = SZ DJI Technology)
         val UUID_DJI_SERVICE: UUID = UUID.fromString("0000fff0-0000-1000-8000-00805f9b34fb")
         const val DJI_MANUFACTURER_ID = 0x08AA
+
+        private const val SCAN_TIMEOUT_MS = 40_000L
+
+        // Give up on a saved sensor that has never linked this session after this many failed
+        // attempts (about 5 minutes at the 30 s back-off). It is retried again on the next
+        // connectSensor() call: ride start, wake from standby, or the rider tapping it.
+        private const val MAX_RETRIES_NEVER_SEEN = 12
     }
 
     private val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -67,6 +74,8 @@ class BleSensorManager(private val context: Context) {
     private val activeConnectedKeys = ConcurrentHashMap.newKeySet<String>()
     private val retryCounts = ConcurrentHashMap<String, Int>()
     private val pendingRetries = ConcurrentHashMap<String, Runnable>()
+    // Sensors that actually linked since the last disconnectAll(): these keep retrying all ride.
+    private val seenKeys = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile var heartRateBpm: Int? = null; private set
     @Volatile var powerWatts: Int? = null; private set
@@ -124,8 +133,19 @@ class BleSensorManager(private val context: Context) {
     private var scanCallback: ScanCallback? = null
     private var resolveScanCallback: ScanCallback? = null
     private val stopResolveScanRunnable = Runnable { stopResolveScan() }
+    private var scanFinishedCallback: (() -> Unit)? = null
+    private val scanTimeoutRunnable = Runnable {
+        val finished = scanFinishedCallback
+        stopScan()
+        finished?.invoke()
+    }
 
-    fun startScan(onFound: (List<ScannedBleDevice>) -> Unit) {
+    /**
+     * Discovery scan for the Sensors tab. It stops by itself after [SCAN_TIMEOUT_MS] so a rider
+     * who walks away from the screen does not leave the radio scanning; [onFinished] is then
+     * called on the main thread so the screen can drop its "scanning" state.
+     */
+    fun startScan(onFound: (List<ScannedBleDevice>) -> Unit, onFinished: () -> Unit = {}) {
         stopScan()
         val scanner = adapter?.bluetoothLeScanner ?: return
         val found = linkedMapOf<String, ScannedBleDevice>()
@@ -156,18 +176,25 @@ class BleSensorManager(private val context: Context) {
         }
         scanCallback = cb
         val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
             .build()
+        scanFinishedCallback = onFinished
         runCatching { scanner.startScan(null, settings, cb) }
+        mainHandler.postDelayed(scanTimeoutRunnable, SCAN_TIMEOUT_MS)
     }
 
     fun stopScan() {
+        mainHandler.removeCallbacks(scanTimeoutRunnable)
+        scanFinishedCallback = null
         val cb = scanCallback ?: return
         scanCallback = null
         runCatching { adapter?.bluetoothLeScanner?.stopScan(cb) }
     }
 
-    fun connectSensor(role: String, address: String, immediate: Boolean = false) {
+    fun connectSensor(role: String, address: String, immediate: Boolean = false) =
+        connect(role, address, immediate, fromRetry = false)
+
+    private fun connect(role: String, address: String, immediate: Boolean, fromRetry: Boolean) {
         // getRemoteDevice throws on anything that is not a MAC address (e.g. an iOS peripheral
         // UUID from device sync); at boot that would be a crash loop.
         if (!BluetoothAdapter.checkBluetoothAddress(address)) return
@@ -176,6 +203,8 @@ class BleSensorManager(private val context: Context) {
         desiredDevices[key] = role to address
         pendingRetries.remove(key)?.let { mainHandler.removeCallbacks(it) }
         if (gatts.containsKey(key)) return
+        // An outside call (ride start, wake, rider tap) starts the failure count afresh.
+        if (!fromRetry) retryCounts.remove(key)
         runCatching {
             gatts[key] = dev.connectGatt(
                 context,
@@ -236,6 +265,7 @@ class BleSensorManager(private val context: Context) {
         pendingRetries.values.forEach { mainHandler.removeCallbacks(it) }
         pendingRetries.clear()
         retryCounts.clear()
+        seenKeys.clear()
         gatts.values.forEach { runCatching { it.close() } }
         gatts.clear()
         activeConnectedKeys.clear()
@@ -249,6 +279,11 @@ class BleSensorManager(private val context: Context) {
         val target = desiredDevices[key] ?: return
         pendingRetries.remove(key)?.let { mainHandler.removeCallbacks(it) }
         val attempt = retryCounts[key] ?: 0
+        if (attempt >= MAX_RETRIES_NEVER_SEEN && key !in seenKeys) {
+            // Probably left at home: stop waking the radio for it until the next connectSensor().
+            retryCounts.remove(key)
+            return
+        }
         val delayMs = when {
             attempt <= 0 -> 2_000L
             attempt == 1 -> 4_000L
@@ -256,11 +291,11 @@ class BleSensorManager(private val context: Context) {
             attempt == 3 -> 15_000L
             else -> 30_000L
         }
-        retryCounts[key] = (attempt + 1).coerceAtMost(5)
+        retryCounts[key] = attempt + 1
         val r = Runnable {
             pendingRetries.remove(key)
             if (desiredDevices.containsKey(key) && !gatts.containsKey(key)) {
-                connectSensor(target.first, target.second, immediate = false)
+                connect(target.first, target.second, immediate = false, fromRetry = true)
             }
         }
         pendingRetries[key] = r
@@ -273,6 +308,7 @@ class BleSensorManager(private val context: Context) {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 activeConnectedKeys += key
+                seenKeys += key
                 retryCounts.remove(key)
                 pendingRetries.remove(key)?.let { mainHandler.removeCallbacks(it) }
                 gatt.discoverServices()
@@ -333,8 +369,23 @@ class BleSensorManager(private val context: Context) {
             handlePacket(role, address, characteristic.uuid, value)
         }
 
+        /**
+         * HR, power and cadence data arrives at 1-4 Hz, so the default 30-50 ms connection interval
+         * keeps the radio busy for nothing. Asked only after the last CCCD write has been answered,
+         * because some stacks drop GATT operations that are queued during a parameter update.
+         * The radar keeps the default: its threat reports are time-critical.
+         */
+        private fun slowDownLink(gatt: BluetoothGatt) {
+            if (role == "radar") return
+            runCatching { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_LOW_POWER) }
+        }
+
         private fun enableNextNotification(gatt: BluetoothGatt) {
-            val ch = notifyQueue.removeFirstOrNull() ?: return
+            val ch = notifyQueue.removeFirstOrNull()
+            if (ch == null) {
+                slowDownLink(gatt)
+                return
+            }
             gatt.setCharacteristicNotification(ch, true)
             val cccd = ch.getDescriptor(UUID_CCCD)
             if (cccd != null) {

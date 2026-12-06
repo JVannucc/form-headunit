@@ -512,8 +512,9 @@ class LocalStore(context: Context) {
         get() = com.formendurance.headunit.model.RideSubtype.fromKey(prefs.getString("selected_ride_type", "road")).key
         set(value) = prefs.edit().putString("selected_ride_type", com.formendurance.headunit.model.RideSubtype.fromKey(value).key).apply()
 
+    /** Dim, then release, the ride screen while the rider is stopped. On unless the rider turns it off. */
     var dimOnSteady: Boolean
-        get() = prefs.getBoolean("dim_on_steady", false)
+        get() = prefs.getBoolean("dim_on_steady", true)
         set(value) = prefs.edit().putBoolean("dim_on_steady", value).apply()
 
     fun saveTrainerLink(origin: String, code: String, secret: String) {
