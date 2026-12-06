@@ -287,7 +287,8 @@ class BleCompanionServer(
                     put("wifiOn", wifi.enabled)
                     put("autoWifiOta", true)
                 }.toString().toByteArray(Charsets.UTF_8)
-                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, json)
+                val slice = if (offset >= json.size) ByteArray(0) else json.copyOfRange(offset, json.size)
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
             } else {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
             }
