@@ -30,6 +30,7 @@ import com.formendurance.headunit.sensors.BleSensorManager
 import com.formendurance.headunit.sensors.DjiActionRemote
 import com.formendurance.headunit.sensors.GpsTracker
 import com.formendurance.headunit.sync.LocalStore
+import com.formendurance.headunit.sync.RideJournal
 import java.util.TimeZone
 import kotlin.math.pow
 
@@ -47,9 +48,11 @@ class RideRecorderService : Service() {
     private val handler = Handler(Looper.getMainLooper())
 
     lateinit var store: LocalStore; private set
+    private lateinit var journal: RideJournal
     lateinit var bleSensors: BleSensorManager; private set
     lateinit var djiRemote: DjiActionRemote; private set
     lateinit var audioCues: AudioCueEngine; private set
+    @Volatile var lastRecoveredRideName: String? = null
     private val analytics = RideAnalyticsEngine()
     private val climbProEngine = com.formendurance.headunit.analytics.ClimbProEngine()
     private val fuelEngine = com.formendurance.headunit.analytics.FuelReminderEngine()
@@ -76,7 +79,9 @@ class RideRecorderService : Service() {
     private var movingSec = 0
 
     private var lastGpsLoc: Location? = null
+    private var lastGpsFixMs = 0L
     private var distanceM = 0.0
+    private var journalFlushedIdx = 0
     private var speedMps = 0.0
     private var maxSpeedMps = 0.0
 
@@ -134,6 +139,8 @@ class RideRecorderService : Service() {
     override fun onCreate() {
         super.onCreate()
         store = LocalStore(this)
+        journal = RideJournal(this)
+        recoverInterruptedRideIfNeeded()
         cachedProfile = store.loadProfile()
         audioCues = AudioCueEngine(this)
         bleSensors = BleSensorManager(this)
@@ -157,9 +164,41 @@ class RideRecorderService : Service() {
         handler.post(tickRunnable)
     }
 
+    private fun recoverInterruptedRideIfNeeded() {
+        if (!journal.hasRecoverableRide()) return
+        val recovered = journal.loadRecoveredRide()
+        if (recovered == null) {
+            journal.clear()
+            return
+        }
+        val (workoutName, finished) = recovered
+        val utcOffsetMin = TimeZone.getDefault().getOffset(finished.startedAtMs) / 60_000
+        val fitBytes = FitWriter.encode(finished, utcOffsetMin, "FormHeadUnit")
+        val rideId = "ride_${finished.startedAtMs}"
+        store.savePendingFit(rideId, fitBytes)
+        val displayName = workoutName ?: "Recovered Ride"
+        store.addRideHistoryEntry(
+            org.json.JSONObject().apply {
+                put("id", rideId)
+                put("startedAtMs", finished.startedAtMs)
+                put("name", displayName)
+                put("distanceKm", finished.totals.distanceM / 1000.0)
+                put("movingSec", finished.totals.movingSec.toInt())
+                put("ascentM", finished.totals.ascentM.toInt())
+                finished.totals.avgPower?.let { put("avgPower", it) }
+                finished.totals.normalizedPower?.let { put("np", it) }
+                finished.totals.trainingStress?.let { put("tss", it.toInt()) }
+            }
+        )
+        lastRecoveredRideName = displayName
+        journal.clear()
+    }
+
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
+        flushJournal(force = true)
+        journal.flushSync()
         handler.removeCallbacks(tickRunnable)
         gps.stop()
         barometer.stop()
@@ -269,6 +308,8 @@ class RideRecorderService : Service() {
         startedAtMs = System.currentTimeMillis()
         pauseStartMs = null
         movingSec = 0
+        lastGpsLoc = null
+        lastGpsFixMs = 0L
         distanceM = 0.0
         speedMps = 0.0
         maxSpeedMps = 0.0
@@ -286,10 +327,12 @@ class RideRecorderService : Service() {
         elevSparkRing.fill(0f); elevSparkIdx = 0; elevSparkCount = 0
 
         records.clear()
+        journalFlushedIdx = 0
         trackPreview.clear()
         pauses.clear()
         laps.clear()
         barometer.resetTotals()
+        barometer.setAccumulating(true)
 
         lapStartMs = startedAtMs
         lapStartRecordIdx = 0
@@ -302,6 +345,7 @@ class RideRecorderService : Service() {
         workoutElapsedSec = 0
         lastStepIndex = 0
         hadRadarThreat = false
+        journal.begin(startedAtMs, activeWorkoutName, profile.ftpWatts)
 
         acquireWakeLock()
         audioCues.intervalStartWork()
@@ -314,10 +358,16 @@ class RideRecorderService : Service() {
         if (!isPaused) {
             isPaused = true
             pauseStartMs = now
+            barometer.setAccumulating(false)
+            flushJournal(force = true)
         } else {
             isPaused = false
             pauseStartMs?.let { pauses += RidePause(it, now) }
             pauseStartMs = null
+            lastGpsLoc = null
+            lastGpsFixMs = 0L
+            barometer.setAccumulating(!analytics.autoPaused)
+            flushJournal(force = true)
         }
         emitSnapshot()
     }
@@ -325,6 +375,7 @@ class RideRecorderService : Service() {
     fun markManualLap() {
         if (!isRecording) return
         closeCurrentLap(System.currentTimeMillis(), trigger = 0)
+        flushJournal(force = true)
         audioCues.lapMarked()
         emitSnapshot()
     }
@@ -342,6 +393,7 @@ class RideRecorderService : Service() {
     fun finishAndSaveRide(): String? {
         crashDetector.stop()
         if (!isRecording) return null
+        barometer.setAccumulating(false)
         val endMs = System.currentTimeMillis()
         pauseStartMs?.let { pauses += RidePause(it, endMs) }
         pauseStartMs = null
@@ -392,6 +444,7 @@ class RideRecorderService : Service() {
         val fitBytes = FitWriter.encode(finished, utcOffsetMin, "FormHeadUnit")
         val rideId = "ride_${startedAtMs}"
         store.savePendingFit(rideId, fitBytes)
+        journal.clear()
         store.addRideHistoryEntry(
             org.json.JSONObject().apply {
                 put("id", rideId)
@@ -419,12 +472,17 @@ class RideRecorderService : Service() {
     fun discardRide() {
         crashDetector.stop()
         if (!isRecording) return
+        barometer.setAccumulating(false)
+        journal.clear()
         isRecording = false
         isPaused = false
         pauseStartMs = null
+        lastGpsLoc = null
+        lastGpsFixMs = 0L
         activeWorkoutName = null
         activeIntervals = emptyList()
         records.clear()
+        journalFlushedIdx = 0
         trackPreview.clear()
         pauses.clear()
         laps.clear()
@@ -439,21 +497,50 @@ class RideRecorderService : Service() {
         emitSnapshot()
     }
 
+    private fun flushJournal(force: Boolean = false) {
+        if (!isRecording || startedAtMs <= 0L) return
+        val unqueued = records.size - journalFlushedIdx
+        if (!force && unqueued < 10) return
+        val batch = if (unqueued > 0) records.subList(journalFlushedIdx, records.size).toList() else emptyList()
+        journalFlushedIdx = records.size
+        journal.appendBatch(
+            startedAtMs = startedAtMs,
+            workoutName = activeWorkoutName,
+            ftpWatts = cachedProfile.ftpWatts,
+            newRecords = batch,
+            distanceM = distanceM,
+            movingSec = movingSec,
+            ascentM = barometer.totalAscentM,
+            descentM = barometer.totalDescentM,
+            pauses = pauses,
+            laps = laps
+        )
+    }
+
     private fun onGpsFix(loc: Location) {
         if (loc.hasAltitude() && loc.accuracy <= 15f) {
             barometer.calibrateFromGps(loc.altitude)
         }
+        val nowMs = if (loc.elapsedRealtimeNanos > 0L) {
+            loc.elapsedRealtimeNanos / 1_000_000L
+        } else {
+            System.currentTimeMillis()
+        }
         val prev = lastGpsLoc
+        val prevMs = lastGpsFixMs
         lastGpsLoc = loc
+        lastGpsFixMs = nowMs
         speedMps = if (loc.hasSpeed()) loc.speed.toDouble() else 0.0
 
-        if (isRecording && !isPaused && !analytics.autoPaused && prev != null) {
+        if (isRecording && !isPaused && !analytics.autoPaused && prev != null && loc.accuracy <= 25f) {
             val d = prev.distanceTo(loc).toDouble()
-            if (d in 0.5..60.0) {
+            val dtSec = if (prevMs > 0L) ((nowMs - prevMs) / 1000.0).coerceIn(0.5, 30.0) else 1.0
+            val impliedMps = d / dtSec
+            if (d >= 1.0 && impliedMps <= 38.0 && (speedMps >= 0.8 || impliedMps >= 1.2)) {
                 distanceM += d
                 if (speedMps > maxSpeedMps) maxSpeedMps = speedMps
 
-                // Keep a lightweight downsampled breadcrumb list (1 point every ~20m)
+                // Keep a lightweight downsampled breadcrumb list (1 point every ~10m)
                 if (trackPreview.isEmpty() || d >= 10.0) {
                     trackPreview += Pair(loc.latitude, loc.longitude)
                     if (trackPreview.size > 1200) trackPreview.removeAt(0)
@@ -516,6 +603,7 @@ class RideRecorderService : Service() {
         val isAutoPaused = if (isRecording && !isPaused) {
             analytics.updateAutoPause(speedMps, pwr, gps.isLocked)
         } else false
+        barometer.setAccumulating(isRecording && !isPaused && !isAutoPaused)
 
         if (isRecording && !isPaused && !isAutoPaused) {
             movingSec++
@@ -591,6 +679,7 @@ class RideRecorderService : Service() {
                 powerWatts = pwr,
                 leftPercent = bleSensors.leftBalancePct
             )
+            flushJournal()
         }
         emitSnapshot()
     }

@@ -10,6 +10,8 @@ import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import com.formendurance.headunit.model.DjiCameraState
 import java.util.UUID
 
@@ -49,24 +51,44 @@ class DjiActionRemote(
     private val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
     private val adapter: BluetoothAdapter? get() = btManager.adapter
 
+    private val handler = Handler(Looper.getMainLooper())
     private var gatt: BluetoothGatt? = null
     private var writeChar: BluetoothGattCharacteristic? = null
     private var seq: Int = 1
+    private var targetAddress: String? = null
+    private var retryAttempt: Int = 0
+    private var pendingRetry: Runnable? = null
 
     @Volatile var state: DjiCameraState = DjiCameraState()
         private set
 
     fun connect(address: String) {
-        disconnect()
-        val dev = adapter?.getRemoteDevice(address) ?: return
-        state = state.copy(deviceName = dev.name ?: "DJI Action 4")
-        gatt = dev.connectGatt(context, true, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        closeGattOnly()
+        targetAddress = address
+        retryAttempt = 0
+        openGatt(address)
     }
 
-    fun disconnect() {
+    private fun openGatt(address: String) {
+        val dev = adapter?.getRemoteDevice(address) ?: return
+        state = state.copy(deviceName = dev.name ?: "DJI Action 4")
+        runCatching {
+            gatt = dev.connectGatt(context, true, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        }
+    }
+
+    private fun closeGattOnly() {
+        pendingRetry?.let { handler.removeCallbacks(it) }
+        pendingRetry = null
         runCatching { gatt?.close() }
         gatt = null
         writeChar = null
+    }
+
+    fun disconnect() {
+        targetAddress = null
+        retryAttempt = 0
+        closeGattOnly()
         updateState(DjiCameraState())
     }
 
@@ -128,11 +150,31 @@ class DjiActionRemote(
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
+            if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                retryAttempt = 0
                 gatt.discoverServices()
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                 writeChar = null
                 updateState(state.copy(connected = false, recording = false))
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    closeGattOnly()
+                    val addr = targetAddress
+                    if (addr != null) {
+                        val delayMs = when (retryAttempt) {
+                            0 -> 2_000L
+                            1 -> 5_000L
+                            2 -> 12_000L
+                            else -> 30_000L
+                        }
+                        retryAttempt = (retryAttempt + 1).coerceAtMost(4)
+                        val r = Runnable {
+                            pendingRetry = null
+                            if (targetAddress == addr && this@DjiActionRemote.gatt == null) openGatt(addr)
+                        }
+                        pendingRetry = r
+                        handler.postDelayed(r, delayMs)
+                    }
+                }
             }
         }
 

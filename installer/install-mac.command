@@ -102,7 +102,7 @@ echo "==> [3/6] Optimizing radios & battery (Airplane Mode + Bluetooth + GPS)...
 "$ADB_BIN" shell settings put global window_animation_scale 0
 "$ADB_BIN" shell settings put global transition_animation_scale 0
 "$ADB_BIN" shell settings put global animator_duration_scale 0
-"$ADB_BIN" shell settings put system screen_off_timeout 600000
+"$ADB_BIN" shell settings put system screen_off_timeout 60000
 
 # 7. Strip phone & Google bloatware (100% reversible via restore-mac.command or factory reset)
 echo "==> [4/6] Stripping phone & Google background bloatware..."

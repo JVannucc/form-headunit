@@ -73,6 +73,10 @@ class BleCompanionServer(
     private var txChar: BluetoothGattCharacteristic? = null
     private var connectedPhone: BluetoothDevice? = null
     private var negotiatedMtu = 247
+    private val notifyLock = Object()
+    @Volatile private var notifyPending = false
+    @Volatile private var lastNotifyStatus = BluetoothGatt.GATT_SUCCESS
+    @Volatile private var streamGeneration = 0
 
     // Inbound reassembly buffer (Phone -> Head Unit)
     private var rxBuffer = ByteArrayOutputStream()
@@ -243,7 +247,20 @@ class BleCompanionServer(
                 onStatusChanged("Phone Connected")
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 if (connectedPhone?.address == device.address) connectedPhone = null
+                synchronized(notifyLock) {
+                    streamGeneration++
+                    notifyPending = false
+                    notifyLock.notifyAll()
+                }
                 onStatusChanged("BLE Ready")
+            }
+        }
+
+        override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            synchronized(notifyLock) {
+                lastNotifyStatus = status
+                notifyPending = false
+                notifyLock.notifyAll()
             }
         }
 
@@ -573,9 +590,9 @@ class BleCompanionServer(
             writeIntLE(this, 1, bytes.size)
             writeIntLE(this, 5, crc.toInt())
         }
+        val gen = ++streamGeneration
         Thread {
-            notifyPhone(device, startHeader)
-            Thread.sleep(25)
+            if (!notifyPhonePaced(device, startHeader, gen)) return@Thread
             var offset = 0
             var seq = 0
             while (offset < bytes.size) {
@@ -585,13 +602,43 @@ class BleCompanionServer(
                 packet[1] = (seq and 0xFF).toByte()
                 packet[2] = ((seq shr 8) and 0xFF).toByte()
                 System.arraycopy(bytes, offset, packet, 3, take)
-                notifyPhone(device, packet)
+                if (!notifyPhonePaced(device, packet, gen)) return@Thread
                 offset += take
                 seq++
-                Thread.sleep(15)
             }
-            notifyPhone(device, byteArrayOf(FRAME_END))
+            notifyPhonePaced(device, byteArrayOf(FRAME_END), gen)
         }.start()
+    }
+
+    private fun notifyPhonePaced(device: BluetoothDevice, packet: ByteArray, generation: Int): Boolean {
+        val ch = txChar ?: return false
+        if (connectedPhone?.address != device.address || streamGeneration != generation) return false
+        val server = gattServer ?: return false
+
+        for (attempt in 0 until 3) {
+            if (connectedPhone?.address != device.address || streamGeneration != generation) return false
+            synchronized(notifyLock) {
+                notifyPending = true
+                lastNotifyStatus = BluetoothGatt.GATT_SUCCESS
+                @Suppress("DEPRECATION")
+                ch.value = packet
+                @Suppress("DEPRECATION")
+                val dispatched = server.notifyCharacteristicChanged(device, ch, false)
+                if (dispatched) {
+                    val deadline = System.currentTimeMillis() + 400L
+                    while (notifyPending && streamGeneration == generation) {
+                        val remaining = deadline - System.currentTimeMillis()
+                        if (remaining <= 0L) break
+                        runCatching { notifyLock.wait(remaining) }
+                    }
+                    notifyPending = false
+                    return streamGeneration == generation && lastNotifyStatus == BluetoothGatt.GATT_SUCCESS
+                }
+                notifyPending = false
+            }
+            runCatching { Thread.sleep(25L) }
+        }
+        return false
     }
 
     private fun notifyPhone(device: BluetoothDevice, packet: ByteArray) {

@@ -23,6 +23,8 @@ class BarometerTracker(context: Context) : SensorEventListener {
     private var calibrated = false
     private var filteredAltitudeM: Double? = null
     private var lastAscentRefM: Double? = null
+    @Volatile var accumulateTotals: Boolean = false
+        private set
 
     var currentAltitudeM: Double? = null
         private set
@@ -39,6 +41,13 @@ class BarometerTracker(context: Context) : SensorEventListener {
 
     fun stop() {
         sensorManager.unregisterListener(this)
+    }
+
+    fun setAccumulating(active: Boolean) {
+        if (active && !accumulateTotals) {
+            lastAscentRefM = filteredAltitudeM
+        }
+        accumulateTotals = active
     }
 
     fun resetTotals() {
@@ -74,7 +83,7 @@ class BarometerTracker(context: Context) : SensorEventListener {
         val ref = lastAscentRefM
         if (ref == null) {
             lastAscentRefM = smooth
-        } else {
+        } else if (accumulateTotals) {
             val delta = smooth - ref
             // 1.5 m hysteresis deadband matches Garmin/Wahoo ascent accumulation
             if (abs(delta) >= 1.5) {

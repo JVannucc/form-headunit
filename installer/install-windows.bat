@@ -73,7 +73,7 @@ echo ==^> [3/6] Optimizing radios and battery ^(Airplane Mode + BT + GPS^)...
 "%ADB_BIN%" shell settings put global window_animation_scale 0
 "%ADB_BIN%" shell settings put global transition_animation_scale 0
 "%ADB_BIN%" shell settings put global animator_duration_scale 0
-"%ADB_BIN%" shell settings put system screen_off_timeout 600000
+"%ADB_BIN%" shell settings put system screen_off_timeout 60000
 
 echo ==^> [4/6] Stripping phone and Google background bloatware...
 for %%b in (

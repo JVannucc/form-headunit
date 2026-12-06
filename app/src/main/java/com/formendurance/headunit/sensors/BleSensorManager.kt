@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import com.formendurance.headunit.model.RadarTarget
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class ScannedBleDevice(
     val address: String,
@@ -66,8 +67,11 @@ class BleSensorManager(private val context: Context) {
     private val adapter: BluetoothAdapter? get() = btManager.adapter
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private val gatts = mutableMapOf<String, BluetoothGatt>()
-    private val connectedRoles = mutableSetOf<String>()
+    private val gatts = ConcurrentHashMap<String, BluetoothGatt>()
+    private val desiredDevices = ConcurrentHashMap<String, Pair<String, String>>()
+    private val activeConnectedKeys = ConcurrentHashMap.newKeySet<String>()
+    private val retryCounts = ConcurrentHashMap<String, Int>()
+    private val pendingRetries = ConcurrentHashMap<String, Runnable>()
 
     @Volatile var heartRateBpm: Int? = null; private set
     @Volatile var powerWatts: Int? = null; private set
@@ -81,15 +85,24 @@ class BleSensorManager(private val context: Context) {
     private var lastHrAtMs = 0L
     private var lastPwrAtMs = 0L
     private var lastCadAtMs = 0L
+    private var lastPwrCadAtMs = 0L
+    private var lastCscCadAtMs = 0L
     private var lastRadarAtMs = 0L
 
-    // Crank revolution state for cadence from CPS or CSC
-    private var lastCrankRevs: Int? = null
-    private var lastCrankTime1024: Int? = null
+    // Separate crank revolution state per source so power meter + CSC cadence never overwrite each other
+    private var pwrLastCrankRevs: Int? = null
+    private var pwrLastCrankTime1024: Int? = null
+    private var cscLastCrankRevs: Int? = null
+    private var cscLastCrankTime1024: Int? = null
+    private var pwrCadenceRpm: Int? = null
+    private var cscCadenceRpm: Int? = null
 
-    val isHrConnected: Boolean get() = "hr" in connectedRoles && (System.currentTimeMillis() - lastHrAtMs) < 10_000L
-    val isPowerConnected: Boolean get() = "pwr" in connectedRoles && (System.currentTimeMillis() - lastPwrAtMs) < 10_000L
-    val isRadarConnected: Boolean get() = "radar" in connectedRoles
+    val isHrConnected: Boolean
+        get() = activeConnectedKeys.any { it.startsWith("hr:") } && (System.currentTimeMillis() - lastHrAtMs) < 10_000L
+    val isPowerConnected: Boolean
+        get() = activeConnectedKeys.any { it.startsWith("pwr:") } && (System.currentTimeMillis() - lastPwrAtMs) < 10_000L
+    val isRadarConnected: Boolean
+        get() = activeConnectedKeys.any { it.startsWith("radar:") }
 
     fun activeHeartRate(): Int? = if (System.currentTimeMillis() - lastHrAtMs < 6_000L) heartRateBpm else null
     fun activePower(): Int? = if (System.currentTimeMillis() - lastPwrAtMs < 4_000L) powerWatts else null
@@ -134,11 +147,20 @@ class BleSensorManager(private val context: Context) {
         runCatching { adapter?.bluetoothLeScanner?.stopScan(cb) }
     }
 
-    fun connectSensor(role: String, address: String) {
+    fun connectSensor(role: String, address: String, immediate: Boolean = false) {
         val dev = adapter?.getRemoteDevice(address) ?: return
         val key = "$role:$address"
+        desiredDevices[key] = role to address
+        pendingRetries.remove(key)?.let { mainHandler.removeCallbacks(it) }
         if (gatts.containsKey(key)) return
-        gatts[key] = dev.connectGatt(context, true, createCallback(role, key), BluetoothDevice.TRANSPORT_LE)
+        runCatching {
+            gatts[key] = dev.connectGatt(
+                context,
+                !immediate,
+                createCallback(role, key, address, immediate),
+                BluetoothDevice.TRANSPORT_LE
+            )
+        }
     }
 
     /** Connects to every saved device for a role (e.g. multiple power meters across multiple bikes). */
@@ -176,9 +198,13 @@ class BleSensorManager(private val context: Context) {
 
     fun disconnectAll() {
         stopScan()
+        desiredDevices.clear()
+        pendingRetries.values.forEach { mainHandler.removeCallbacks(it) }
+        pendingRetries.clear()
+        retryCounts.clear()
         gatts.values.forEach { runCatching { it.close() } }
         gatts.clear()
-        connectedRoles.clear()
+        activeConnectedKeys.clear()
         radarWriteChar = null
     }
 
@@ -206,16 +232,47 @@ class BleSensorManager(private val context: Context) {
         gatt.writeCharacteristic(ch)
     }
 
-    private fun createCallback(role: String, key: String) = object : BluetoothGattCallback() {
+    private fun scheduleReconnect(role: String, key: String, address: String) {
+        val target = desiredDevices[key] ?: return
+        pendingRetries.remove(key)?.let { mainHandler.removeCallbacks(it) }
+        val attempt = retryCounts[key] ?: 0
+        val delayMs = when {
+            attempt <= 0 -> 2_000L
+            attempt == 1 -> 4_000L
+            attempt == 2 -> 8_000L
+            attempt == 3 -> 15_000L
+            else -> 30_000L
+        }
+        retryCounts[key] = (attempt + 1).coerceAtMost(5)
+        val r = Runnable {
+            pendingRetries.remove(key)
+            if (desiredDevices.containsKey(key) && !gatts.containsKey(key)) {
+                connectSensor(target.first, target.second, immediate = false)
+            }
+        }
+        pendingRetries[key] = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
+    private fun createCallback(role: String, key: String, address: String, immediate: Boolean) = object : BluetoothGattCallback() {
         private val notifyQueue = ArrayDeque<BluetoothGattCharacteristic>()
 
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                connectedRoles += role
+            if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                activeConnectedKeys += key
+                retryCounts.remove(key)
+                pendingRetries.remove(key)?.let { mainHandler.removeCallbacks(it) }
                 gatt.discoverServices()
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                val stillHasRole = gatts.keys.any { it.startsWith("$role:") && it != key }
-                if (!stillHasRole) connectedRoles -= role
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
+                activeConnectedKeys -= key
+                if (role == "radar") radarWriteChar = null
+                if (status != BluetoothGatt.GATT_SUCCESS || immediate) {
+                    runCatching { gatt.close() }
+                    gatts.remove(key)
+                    if (desiredDevices.containsKey(key)) {
+                        scheduleReconnect(role, key, address)
+                    }
+                }
             }
         }
 
@@ -336,7 +393,7 @@ class BleSensorManager(private val context: Context) {
         if ((flags and 0x20) != 0 && data.size >= offset + 4) {
             val revs = (data[offset].toInt() and 0xFF) or ((data[offset + 1].toInt() and 0xFF) shl 8)
             val time = (data[offset + 2].toInt() and 0xFF) or ((data[offset + 3].toInt() and 0xFF) shl 8)
-            updateCrankCadence(revs, time, now)
+            updateCrankCadence(fromPower = true, revs = revs, time1024 = time, now = now)
         }
     }
 
@@ -348,28 +405,45 @@ class BleSensorManager(private val context: Context) {
         if ((flags and 0x02) != 0 && data.size >= offset + 4) {
             val revs = (data[offset].toInt() and 0xFF) or ((data[offset + 1].toInt() and 0xFF) shl 8)
             val time = (data[offset + 2].toInt() and 0xFF) or ((data[offset + 3].toInt() and 0xFF) shl 8)
-            updateCrankCadence(revs, time, now)
+            updateCrankCadence(fromPower = false, revs = revs, time1024 = time, now = now)
         }
     }
 
-    private fun updateCrankCadence(revs: Int, time1024: Int, now: Long) {
-        val prevRevs = lastCrankRevs
-        val prevTime = lastCrankTime1024
-        lastCrankRevs = revs
-        lastCrankTime1024 = time1024
+    private fun updateCrankCadence(fromPower: Boolean, revs: Int, time1024: Int, now: Long) {
+        val prevRevs: Int?
+        val prevTime: Int?
+        if (fromPower) {
+            prevRevs = pwrLastCrankRevs
+            prevTime = pwrLastCrankTime1024
+            pwrLastCrankRevs = revs
+            pwrLastCrankTime1024 = time1024
+        } else {
+            prevRevs = cscLastCrankRevs
+            prevTime = cscLastCrankTime1024
+            cscLastCrankRevs = revs
+            cscLastCrankTime1024 = time1024
+        }
         if (prevRevs == null || prevTime == null) return
         val dRevs = (revs - prevRevs) and 0xFFFF
         val dTime = (time1024 - prevTime) and 0xFFFF
+        var computed: Int? = null
         if (dRevs == 0) {
-            cadenceRpm = 0
-            lastCadAtMs = now
+            computed = 0
         } else if (dTime > 0) {
             val rpm = ((dRevs.toDouble() / (dTime / 1024.0)) * 60.0).toInt()
-            if (rpm in 0..220) {
-                cadenceRpm = rpm
-                lastCadAtMs = now
-            }
+            if (rpm in 0..220) computed = rpm
         }
+        if (computed == null) return
+        if (fromPower) {
+            pwrCadenceRpm = computed
+            lastPwrCadAtMs = now
+        } else {
+            cscCadenceRpm = computed
+            lastCscCadAtMs = now
+        }
+        val usePower = (now - lastPwrCadAtMs) < 4_000L && pwrCadenceRpm != null
+        cadenceRpm = if (usePower) pwrCadenceRpm else cscCadenceRpm
+        lastCadAtMs = if (usePower) lastPwrCadAtMs else lastCscCadAtMs
     }
 
     /**

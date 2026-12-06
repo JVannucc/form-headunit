@@ -239,6 +239,11 @@ class HeadUnitActivity : AppCompatActivity() {
                     }
                 )
             }
+            if (svc.lastRecoveredRideName != null) {
+                syncStatus = "Recovered ride saved"
+                refreshHomeWorkout()
+                renderStatusBar()
+            }
             if (currentMainTab == "sensors") renderSensorsView(force = true)
         }
         override fun onServiceDisconnected(name: ComponentName?) { recorder = null }
@@ -247,7 +252,6 @@ class HeadUnitActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         FormTheme.initFonts(this)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         store = LocalStore(this)
         offlineMaps = com.formendurance.headunit.map.OfflineMapManager(this)
@@ -301,10 +305,8 @@ class HeadUnitActivity : AppCompatActivity() {
         super.onStart()
         recorder?.wakeFromStandby()
         companionServer.start()
-        if (currentSnap.isRecording || showingTrainerRemote) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        updateKeepScreenOn()
+        if (!currentSnap.isRecording && !showingTrainerRemote) {
             splashOverlay.playWake(currentSnap.batteryPercent)
         }
         if (currentMainTab == "sensors") renderSensorsView(force = true)
@@ -312,9 +314,18 @@ class HeadUnitActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        updateKeepScreenOn()
         if (!currentSnap.isRecording && !showingTrainerRemote) {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             recorder?.enterStandbyIfIdle()
+        }
+    }
+
+    private fun updateKeepScreenOn() {
+        val keepAwake = currentSnap.isRecording || showingTrainerRemote
+        if (keepAwake) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
@@ -752,10 +763,10 @@ class HeadUnitActivity : AppCompatActivity() {
                 )
                 when (d.kind) {
                     "DJI" -> recorder?.djiRemote?.connect(d.address)
-                    "RADAR" -> recorder?.bleSensors?.connectSensor("radar", d.address)
-                    "HR" -> recorder?.bleSensors?.connectSensor("hr", d.address)
-                    "PWR" -> recorder?.bleSensors?.connectSensor("pwr", d.address)
-                    else -> recorder?.bleSensors?.connectSensor("csc", d.address)
+                    "RADAR" -> recorder?.bleSensors?.connectSensor("radar", d.address, immediate = true)
+                    "HR" -> recorder?.bleSensors?.connectSensor("hr", d.address, immediate = true)
+                    "PWR" -> recorder?.bleSensors?.connectSensor("pwr", d.address, immediate = true)
+                    else -> recorder?.bleSensors?.connectSensor("csc", d.address, immediate = true)
                 }
                 recorder?.audioCues?.intervalCountdown()
                 renderSensorsView(force = true)
@@ -939,6 +950,7 @@ class HeadUnitActivity : AppCompatActivity() {
         currentMainTab = tab
         showingTrainerRemote = false
         showingDjiSheet = false
+        updateKeepScreenOn()
         setQuickDrawerOpen(false)
         setScreenGround(FormTheme.GROUND)
         topBar.setPadding(dp(16), 0, dp(16), 0)
@@ -1794,38 +1806,8 @@ class HeadUnitActivity : AppCompatActivity() {
         row2.addView(spacer(dp(8)))
         row2.addView(drawerDjiBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
         sheet.addView(row2)
-        sheet.addView(spacer(dp(8)))
 
-        // Row 3: Monochrome Music Transport Strip (zero system emojis)
-        val musicBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = keyBg(FormTheme.BTN_BG, FormTheme.LINE, radiusDp = 12)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48))
-        }
-        fun musicBtn(label: String, fg: Int, weight: Float, cmd: String): TextView = TextView(this).apply {
-            text = label
-            setTextColor(fg)
-            textSize = 11.5f
-            letterSpacing = 0.08f
-            typeface = FormTheme.fontBold
-            gravity = Gravity.CENTER
-            isClickable = true
-            isFocusable = true
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight)
-            setOnClickListener {
-                companionServer.sendMediaCommand(cmd)
-                resetDrawerAutoDismiss()
-            }
-        }
-        musicBar.addView(musicBtn("PREV", FormTheme.MUTED, 1f, "PREV"))
-        musicBar.addView(verticalHairline())
-        musicBar.addView(musicBtn("PLAY / PAUSE", FormTheme.INK, 1.4f, "PLAY_PAUSE"))
-        musicBar.addView(verticalHairline())
-        musicBar.addView(musicBtn("NEXT", FormTheme.MUTED, 1f, "NEXT"))
-        sheet.addView(musicBar)
-
-        // Row 4: Discard Ride (only visible when Paused, 2-tap gloved confirmation)
+        // Row 3: Discard Ride (only visible when Paused, 2-tap gloved confirmation)
         drawerDiscardBtn = makeSteelButton(
             "Discard ride",
             FormTheme.DANGER_BG,
@@ -1885,14 +1867,22 @@ class HeadUnitActivity : AppCompatActivity() {
     private fun updateDrawerState() {
         if (!::drawerLiveBtn.isInitialized) return
         val s = currentSnap
-        if (liveTrackEnabled) {
-            drawerLiveBtn.text = "Live ON"
-            drawerLiveBtn.setTextColor(FormTheme.SUCCESS_TEXT)
-            drawerLiveBtn.background = keyBg(FormTheme.SUCCESS_BG, FormTheme.SUCCESS_BORDER, radiusDp = 12)
-        } else {
-            drawerLiveBtn.text = "Live OFF"
-            drawerLiveBtn.setTextColor(FormTheme.MUTED)
-            drawerLiveBtn.background = keyBg(FormTheme.BTN_BG, FormTheme.BTN_BORDER, radiusDp = 12)
+        when {
+            liveTrackEnabled && companionServer.isPhoneConnected -> {
+                drawerLiveBtn.text = "Live · Relay ON"
+                drawerLiveBtn.setTextColor(FormTheme.SUCCESS_TEXT)
+                drawerLiveBtn.background = keyBg(FormTheme.SUCCESS_BG, FormTheme.SUCCESS_BORDER, radiusDp = 12)
+            }
+            liveTrackEnabled -> {
+                drawerLiveBtn.text = "Live · No Phone"
+                drawerLiveBtn.setTextColor(FormTheme.INK)
+                drawerLiveBtn.background = keyBg(FormTheme.BTN_BG, FormTheme.LINE, radiusDp = 12)
+            }
+            else -> {
+                drawerLiveBtn.text = "Live OFF"
+                drawerLiveBtn.setTextColor(FormTheme.MUTED)
+                drawerLiveBtn.background = keyBg(FormTheme.BTN_BG, FormTheme.BTN_BORDER, radiusDp = 12)
+            }
         }
 
         val lightMode = recorder?.bleSensors?.radarLightMode ?: RadarLightMode.DAY_FLASH
@@ -2159,6 +2149,7 @@ class HeadUnitActivity : AppCompatActivity() {
     private fun openTrainerRemote(origin: String, code: String, secret: String) {
         stopSensorsScan()
         showingTrainerRemote = true
+        updateKeepScreenOn()
         setScreenGround(FormTheme.OLED_BLACK)
         topBar.setPadding(dp(16), 0, dp(16), 0)
         contentHost.setPadding(dp(16), 0, dp(16), 0)
@@ -2171,7 +2162,6 @@ class HeadUnitActivity : AppCompatActivity() {
         djiSheetView.visibility = View.GONE
         bottomNavBar.visibility = View.GONE
         trainerView.visibility = View.VISIBLE
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (code.isNotEmpty() && secret.isNotEmpty()) {
             trainerStatusText.text = "TRAINER · Connecting ($code)…"
             trainerRemote.start(origin, code, secret)
@@ -2182,6 +2172,7 @@ class HeadUnitActivity : AppCompatActivity() {
 
     private fun closeTrainerRemote() {
         showingTrainerRemote = false
+        updateKeepScreenOn()
         trainerRemote.stop()
         trainerView.visibility = View.GONE
         showHomeScreen()
@@ -2295,9 +2286,10 @@ class HeadUnitActivity : AppCompatActivity() {
 
     private fun showRideScreen() {
         stopSensorsScan()
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         showingTrainerRemote = false
         showingDjiSheet = false
+        updateKeepScreenOn()
+        updateKeepScreenOn()
         setQuickDrawerOpen(false)
         setScreenGround(FormTheme.OLED_BLACK)
         topBar.setPadding(dp(12), 0, dp(12), 0)
@@ -2322,6 +2314,7 @@ class HeadUnitActivity : AppCompatActivity() {
 
     private fun showHomeScreen() {
         returnToRideAfterEdit = false
+        updateKeepScreenOn()
         selectMainTab("overview")
     }
 
@@ -2395,7 +2388,9 @@ class HeadUnitActivity : AppCompatActivity() {
     }
 
     private fun renderSnapshot(s: LiveRideSnapshot) {
+        val wasRecording = currentSnap.isRecording
         currentSnap = s
+        if (wasRecording != s.isRecording) updateKeepScreenOn()
         renderStatusBar()
         radarOverlay.update(s.radarTargets)
 

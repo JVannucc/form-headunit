@@ -7,6 +7,7 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Bundle
 import android.os.Looper
+import android.os.SystemClock
 
 /**
  * Pure Android LocationManager 1 Hz GPS tracker.
@@ -24,7 +25,12 @@ class GpsTracker(
     val isLocked: Boolean
         get() {
             val loc = lastLocation ?: return false
-            return (System.currentTimeMillis() - loc.time) < 8_000L && loc.accuracy <= 25f
+            val fresh = if (loc.elapsedRealtimeNanos > 0L) {
+                (SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos) < 8_000_000_000L
+            } else {
+                (System.currentTimeMillis() - loc.time) < 8_000L
+            }
+            return fresh && loc.accuracy <= 25f
         }
 
     @SuppressLint("MissingPermission")
