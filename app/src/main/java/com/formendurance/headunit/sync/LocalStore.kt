@@ -208,6 +208,25 @@ class LocalStore(context: Context) {
         }
     }
 
+    /** Backfills missing ascentM values on synced cloud entries in a single disk write. */
+    fun backfillRideHistoryAscents(ascentById: Map<String, Int>) {
+        if (ascentById.isEmpty()) return
+        val entries = loadRideHistory()
+        var dirty = false
+        for (entry in entries) {
+            val id = entry.optString("id")
+            val ascent = ascentById[id] ?: continue
+            if (ascent > 0 && entry.optInt("ascentM", 0) <= 0) {
+                entry.put("ascentM", ascent)
+                dirty = true
+            }
+        }
+        if (dirty) {
+            val arr = JSONArray().apply { entries.forEach { put(it) } }
+            historyFile.writeText(arr.toString())
+        }
+    }
+
     /** Merges synced Form Endurance cloud activities with any locally recorded pending rides. */
     fun mergeCloudRideHistory(cloudEntries: List<JSONObject>) {
         if (cloudEntries.isEmpty()) return

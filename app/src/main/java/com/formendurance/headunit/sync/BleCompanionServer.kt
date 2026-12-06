@@ -72,8 +72,9 @@ class BleCompanionServer(
     private var gattServer: BluetoothGattServer? = null
     private var txChar: BluetoothGattCharacteristic? = null
     private var connectedPhone: BluetoothDevice? = null
-    private var negotiatedMtu = 247
+    private var negotiatedMtu = 185
     private val notifyLock = Object()
+    private val txExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     @Volatile private var notifyPending = false
     @Volatile private var lastNotifyStatus = BluetoothGatt.GATT_SUCCESS
     @Volatile private var streamGeneration = 0
@@ -244,6 +245,7 @@ class BleCompanionServer(
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 connectedPhone = device
+                negotiatedMtu = 185
                 onStatusChanged("Phone Connected")
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 if (connectedPhone?.address == device.address) connectedPhone = null
@@ -398,9 +400,12 @@ class BleCompanionServer(
                 val payload = rxBuffer.toByteArray()
                 val crc = CRC32().apply { update(payload) }.value
                 if (payload.size == rxExpectedLen && crc == rxExpectedCrc) {
-                    applySyncedPayload(device, payload)
+                    txExecutor.execute {
+                        runCatching { Thread.sleep(25L) }
+                        applySyncedPayload(device, payload)
+                    }
                 } else {
-                    sendResp(device, JSONObject().put("ok", false).put("error", "crc_mismatch"))
+                    sendRespReliable(device, JSONObject().put("ok", false).put("error", "crc_mismatch"))
                     onStatusChanged("Sync CRC Error")
                 }
             }
@@ -438,44 +443,50 @@ class BleCompanionServer(
                 store.mergeCloudRideHistory(list)
             }
             root.optJSONObject("activityDetails")?.let { detailsMap ->
+                val ascentById = LinkedHashMap<String, Int>()
                 val keys = detailsMap.keys()
                 while (keys.hasNext()) {
                     val actId = keys.next()
                     val detailObj = detailsMap.optJSONObject(actId) ?: continue
                     store.saveActivityDetail(actId, detailObj)
                     val ascent = detailObj.optInt("ascentM", 0)
-                    if (ascent > 0) {
-                        store.updateRideHistoryEntry(actId) { row ->
-                            if (row.optInt("ascentM", 0) <= 0) row.put("ascentM", ascent)
-                        }
-                    }
+                    if (ascent > 0) ascentById[actId] = ascent
+                }
+                if (ascentById.isNotEmpty()) {
+                    store.backfillRideHistoryAscents(ascentById)
                 }
             }
             handler.post { onWorkoutsUpdated() }
             val mergedArr = JSONArray().apply { store.loadSavedDevices().forEach { put(it.toJson()) } }
             val profilesArr = JSONArray().apply { store.loadComputerProfiles().forEach { put(it.toJson()) } }
+            val maxNotify = (negotiatedMtu - 6).coerceAtLeast(18)
+
             val fullResp = JSONObject()
                 .put("ok", true)
                 .put("synced", true)
                 .put("devices", mergedArr)
                 .put("computerProfiles", profilesArr)
-            val maxNotify = (negotiatedMtu - 4).coerceAtLeast(180)
-            if (fullResp.toString().toByteArray(Charsets.UTF_8).size <= maxNotify) {
-                sendResp(device, fullResp)
-            } else {
-                sendResp(
-                    device,
-                    JSONObject()
-                        .put("ok", true)
-                        .put("synced", true)
-                        .put("devices", mergedArr)
-                        .put("computerProfilesChunked", true)
-                )
+            val devicesInlineResp = JSONObject()
+                .put("ok", true)
+                .put("synced", true)
+                .put("devices", mergedArr)
+                .put("computerProfilesChunked", true)
+            val compactResp = JSONObject()
+                .put("ok", true)
+                .put("synced", true)
+                .put("devicesChunked", true)
+                .put("computerProfilesChunked", true)
+
+            val chosen = when {
+                fullResp.toString().toByteArray(Charsets.UTF_8).size <= maxNotify -> fullResp
+                devicesInlineResp.toString().toByteArray(Charsets.UTF_8).size <= maxNotify -> devicesInlineResp
+                else -> compactResp
             }
+            sendRespReliableNow(device, chosen)
             store.hasLocalProfileEdits = false
             onStatusChanged("Synced")
         }.onFailure {
-            sendResp(device, JSONObject().put("ok", false).put("error", it.message ?: "parse_error"))
+            sendRespReliableNow(device, JSONObject().put("ok", false).put("error", it.message ?: "parse_error"))
         }
     }
 
@@ -489,10 +500,16 @@ class BleCompanionServer(
                         JSONObject()
                             .put("id", id)
                             .put("bytes", f.length())
-                            .put("hasMeta", store.loadPendingRideMeta(id) != null)
+                            .apply {
+                                if (store.loadPendingRideMeta(id) != null) put("hasMeta", true)
+                            }
                     )
                 }
-                sendResp(device, JSONObject().put("ok", true).put("rides", rides))
+                sendRespReliable(device, JSONObject().put("ok", true).put("rides", rides))
+            }
+            cmd == "GET_DEVICES" -> {
+                val mergedArr = JSONArray().apply { store.loadSavedDevices().forEach { put(it.toJson()) } }
+                streamBytesToPhone(device, mergedArr.toString().toByteArray(Charsets.UTF_8))
             }
             cmd == "GET_PROFILES" -> {
                 val profilesArr = JSONArray().apply { store.loadComputerProfiles().forEach { put(it.toJson()) } }
@@ -608,6 +625,18 @@ class BleCompanionServer(
         notifyPhone(device, packet)
     }
 
+    private fun sendRespReliable(device: BluetoothDevice, json: JSONObject) {
+        txExecutor.execute { sendRespReliableNow(device, json) }
+    }
+
+    private fun sendRespReliableNow(device: BluetoothDevice, json: JSONObject) {
+        val body = json.toString().toByteArray(Charsets.UTF_8)
+        val packet = ByteArray(1 + body.size)
+        packet[0] = FRAME_RESP
+        System.arraycopy(body, 0, packet, 1, body.size)
+        notifyPhonePaced(device, packet, streamGeneration)
+    }
+
     private fun streamBytesToPhone(device: BluetoothDevice, bytes: ByteArray) {
         val chunkMax = (negotiatedMtu - 6).coerceIn(20, 480)
         val crc = CRC32().apply { update(bytes) }.value
@@ -617,8 +646,8 @@ class BleCompanionServer(
             writeIntLE(this, 5, crc.toInt())
         }
         val gen = ++streamGeneration
-        Thread {
-            if (!notifyPhonePaced(device, startHeader, gen)) return@Thread
+        txExecutor.execute {
+            if (!notifyPhonePaced(device, startHeader, gen)) return@execute
             var offset = 0
             var seq = 0
             while (offset < bytes.size) {
@@ -628,12 +657,12 @@ class BleCompanionServer(
                 packet[1] = (seq and 0xFF).toByte()
                 packet[2] = ((seq shr 8) and 0xFF).toByte()
                 System.arraycopy(bytes, offset, packet, 3, take)
-                if (!notifyPhonePaced(device, packet, gen)) return@Thread
+                if (!notifyPhonePaced(device, packet, gen)) return@execute
                 offset += take
                 seq++
             }
             notifyPhonePaced(device, byteArrayOf(FRAME_END), gen)
-        }.start()
+        }
     }
 
     private fun notifyPhonePaced(device: BluetoothDevice, packet: ByteArray, generation: Int): Boolean {
