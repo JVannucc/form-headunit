@@ -42,6 +42,7 @@ import com.formendurance.headunit.model.CrashAlert
 import com.formendurance.headunit.model.FieldCatalog
 import com.formendurance.headunit.model.FieldFormatter
 import com.formendurance.headunit.model.LiveRideSnapshot
+import com.formendurance.headunit.model.StartPrompt
 import com.formendurance.headunit.model.RideDebrief
 import com.formendurance.headunit.model.SyncedComputerProfile
 import com.formendurance.headunit.model.SyncedWorkout
@@ -51,6 +52,7 @@ import com.formendurance.headunit.sync.BleCompanionServer
 import com.formendurance.headunit.sync.LocalStore
 import com.formendurance.headunit.sync.SavedBleDevice
 import com.formendurance.headunit.sync.WifiController
+import com.formendurance.headunit.device.AutoUpdater
 import com.formendurance.headunit.trainer.TrainerRemoteClient
 import com.formendurance.headunit.trainer.TrainerRemoteSnapshot
 import org.json.JSONObject
@@ -215,6 +217,8 @@ class HeadUnitActivity : AppCompatActivity() {
     private lateinit var routesView: RoutesView
     private lateinit var wifiPickerView: WifiPickerView
     private lateinit var phoneApprovalView: PhoneApprovalView
+    /** "Forgot to start?": the same sheet, its own instance so it never answers a phone's question. */
+    private lateinit var startPromptView: PhoneApprovalView
     private var formKeyboard: FormKeyboard? = null
     private lateinit var screensView: ScreensEditorView
     private lateinit var sensorsView: SensorsScreenView
@@ -400,6 +404,9 @@ class HeadUnitActivity : AppCompatActivity() {
                 )
             }
         )
+        // Updates itself from GitHub while charging; schedules nothing new if already scheduled.
+        AutoUpdater.ensureScheduled(this)
+        AutoUpdater.installAllowedWhenScreenOn = { onOverviewForUpdate }
         companionServer.onTrainerNone = { runOnUiThread { onNoTrainerRide() } }
         // The rider opened Trainer before the phone was in reach: ask as soon as it is.
         companionServer.onPhoneLinked = {
@@ -486,7 +493,9 @@ class HeadUnitActivity : AppCompatActivity() {
     /** Applies keep-on and brightness: both are derived from the ride state and [screenPower]. */
     private fun updateKeepScreenOn() {
         val released = screenPower is ScreenPower.Released
-        val keepAwake = (currentSnap.isRecording || inTrainerSession) && !released
+        val movingNotRecording = !currentSnap.isRecording && currentSnap.speedKmh >= RIDING_KMH
+        val keepAwake = (currentSnap.isRecording || inTrainerSession || movingNotRecording ||
+            currentSnap.startPrompt is StartPrompt.Offered) && !released
         val flagOn = window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0
         if (keepAwake && !flagOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -505,6 +514,7 @@ class HeadUnitActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        AutoUpdater.installAllowedWhenScreenOn = null
         uiHandler.removeCallbacks(autoDismissDrawerRunnable)
         offlineMaps.closeAll()
         trainerRemote.stop()
@@ -530,6 +540,12 @@ class HeadUnitActivity : AppCompatActivity() {
         }
         // The phone question must be answered, not backed out of into the screen underneath.
         if (phoneApprovalView.visibility == View.VISIBLE) return
+        if (startPromptView.isAsking) {
+            // Back means "not now", not a ride started by a stray press.
+            startPromptView.dismiss()
+            recorder?.dismissForgottenStart()
+            return
+        }
         if (quickDrawerOpen) {
             setQuickDrawerOpen(false)
             return
@@ -890,6 +906,9 @@ class HeadUnitActivity : AppCompatActivity() {
         outerFrame.addView(mainCol)
         outerFrame.addView(quickDrawerScrim)
         outerFrame.addView(radarOverlay)
+        startPromptView = PhoneApprovalView(this)
+        outerFrame.addView(startPromptView)
+        // Added last: a phone asking to connect sits above everything, the start prompt included.
         phoneApprovalView = PhoneApprovalView(this)
         outerFrame.addView(phoneApprovalView)
         outerFrame.addView(splashOverlay)
@@ -1092,7 +1111,15 @@ class HeadUnitActivity : AppCompatActivity() {
                     uiHandler.postDelayed({ if (isOnTab(MainTab.SENSORS)) renderSensorsView(force = true) }, 3500L)
                 }
             },
-            onOpenWifiNetworks = { openWifiSettingsPanel() }
+            onOpenWifiNetworks = { openWifiSettingsPanel() },
+            onCycleAutoLap = {
+                val choices = store.autoLapKmChoices
+                val now = recorder?.autoLapKm ?: store.autoLapKm
+                val next = choices[(choices.indexOf(now) + 1).mod(choices.size)]
+                // Through the recorder when it is there, so a ride in progress picks it up.
+                recorder?.setAutoLapKm(next) ?: run { store.autoLapKm = next }
+                renderSensorsView(force = true)
+            }
         ).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1144,7 +1171,10 @@ class HeadUnitActivity : AppCompatActivity() {
                 radarTargetCount = s.radarTargets.size,
                 wifiEnabled = wifi.enabled,
                 wifiConnected = wifi.connected,
-                wifiSsid = wifi.ssid
+                wifiSsid = wifi.ssid,
+                batteries = s.sensorBatteries,
+                autoLapKm = recorder?.autoLapKm ?: store.autoLapKm,
+                updateLine = AutoUpdater.statusLine(this)
             ),
             force = force
         )
@@ -1251,6 +1281,7 @@ class HeadUnitActivity : AppCompatActivity() {
         }
         if (next != Screen.Tab(MainTab.SENSORS)) stopSensorsScan()
         screen = next
+        onOverviewForUpdate = next == Screen.Tab(MainTab.OVERVIEW)
 
         // A change of screen counts as the rider's doing; leaving the HUD ends any dimming.
         stepScreenPower(currentSnap, null, riderInput = true)
@@ -2482,6 +2513,12 @@ class HeadUnitActivity : AppCompatActivity() {
         trainerView.addView(ctrlRow)
     }
 
+    /**
+     * Read by the updater's background thread: an update may restart the app while the screen is
+     * on only from Overview (a ride in progress is blocked separately by its journal).
+     */
+    @Volatile private var onOverviewForUpdate = false
+
     /** A trainer session is running on this screen (not just the screen waiting for one). */
     private var trainerLinked = false
     /** Wi-Fi was off and the remote turned it on; it goes off again when the remote closes. */
@@ -2663,6 +2700,37 @@ class HeadUnitActivity : AppCompatActivity() {
     }
 
     /** Starts a ride and opens the HUD. Does nothing until the recorder service is bound. */
+    /** Shows or withdraws "Forgot to start?" from the snapshot; the recorder decides when. */
+    private fun renderStartPrompt(s: LiveRideSnapshot) {
+        val offered = s.startPrompt as? StartPrompt.Offered
+        val canAsk = offered != null && !s.isRecording && screen !is Screen.PostRideSummary &&
+            screen !is Screen.TrainerRemote
+        if (canAsk && !startPromptView.isAsking) {
+            val minutes = ((System.currentTimeMillis() - offered!!.bufferedFromMs) / 60_000L).coerceAtLeast(1L)
+            startPromptView.ask(
+                PhoneApprovalView.Question(
+                    eyebrow = "RIDING?",
+                    title = "Forgot to start?",
+                    subject = "You've been riding for about $minutes min",
+                    detail = "Start now and the ride keeps those minutes.",
+                    yes = "Start ride",
+                    no = "Not now"
+                )
+            ) { start ->
+                if (start) {
+                    if (recorder?.acceptForgottenStart() == true) {
+                        ridePage = 1
+                        show(Screen.Ride)
+                    }
+                } else {
+                    recorder?.dismissForgottenStart()
+                }
+            }
+        } else if (!canAsk && startPromptView.isAsking) {
+            startPromptView.dismiss()
+        }
+    }
+
     private fun startRideAndShow(workout: SyncedWorkout?, landingPage: Int) {
         val rec = recorder ?: return
         // If a ride is somehow already running, go back to it; never start over the top of it.
@@ -2801,6 +2869,13 @@ class HeadUnitActivity : AppCompatActivity() {
                 climbBannerText.background = keyBg(FormTheme.BTN_BG, FormTheme.ACCENT)
                 climbBannerText.setOnClickListener { recorder?.dismissAlerts() }
             }
+            s.sensorBatteryWarning != null -> {
+                climbBannerText.visibility = View.VISIBLE
+                setTextIfChanged(climbBannerText, "LOW BATTERY · ${s.sensorBatteryWarning}  (TAP OK)")
+                climbBannerText.setTextColor(FormTheme.ACCENT)
+                climbBannerText.background = keyBg(FormTheme.BTN_BG, FormTheme.ACCENT)
+                climbBannerText.setOnClickListener { recorder?.dismissAlerts() }
+            }
             s.climbPro == null && s.isClimbing -> {
                 climbBannerText.visibility = View.VISIBLE
                 val gStr = s.gradePercent?.let { String.format(Locale.US, "%.1f%%", it) } ?: ""
@@ -2841,6 +2916,11 @@ class HeadUnitActivity : AppCompatActivity() {
         renderStatusBar()
         radarOverlay.update(s.radarTargets, linked = s.radarConnected, riding = s.isRecording)
         renderAlertBanner(s)
+        renderStartPrompt(s)
+        // Moving without recording: keep the screen on so "Forgot to start?" can be seen.
+        if ((prev.startPrompt is StartPrompt.Offered) != (s.startPrompt is StartPrompt.Offered) ||
+            (prev.speedKmh >= RIDING_KMH) != (s.speedKmh >= RIDING_KMH)
+        ) updateKeepScreenOn()
 
         if (isOnTab(MainTab.SENSORS)) renderSensorsView()
         if (screen is Screen.DjiSheet) updateDjiSheetUi()
@@ -3236,3 +3316,5 @@ private const val DIM_AFTER_PAUSED_MS = 30_000L
 private const val RELEASE_AFTER_DIMMED_MS = 180_000L
 /** Window brightness while dimmed: close to black on OLED, still faintly readable. */
 private const val DIM_BRIGHTNESS = 0.05f
+/** Moving this fast without recording looks like riding (the recorder's own threshold, 4 m/s). */
+private const val RIDING_KMH = 14.4

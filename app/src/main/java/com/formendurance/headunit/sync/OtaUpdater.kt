@@ -28,6 +28,9 @@ object OtaUpdater {
     /** One update at a time: two downloads used to write the same file at once. */
     private val busy = AtomicBoolean(false)
 
+    /** True while a download or install hand-off is running. */
+    fun isBusy(): Boolean = busy.get()
+
     /**
      * Told how an install ended, once Android reports back. `ok` is only ever false here:
      * a successful install replaces the app, so nothing is left running to be told.
@@ -115,13 +118,16 @@ object OtaUpdater {
     /**
      * Downloads an APK over HTTPS and installs it silently via Device Owner.
      * [onFinished] gets false if the update did not reach a committed install.
+     * [beforeInstall], when given, runs after the download and just before the install is
+     * committed; if it returns false the file is dropped and the update counts as not done.
      */
     fun downloadAndInstallFromUrl(
         context: Context,
         urlString: String,
         expectedSha256: String? = null,
         onStatus: (String) -> Unit,
-        onFinished: ((Boolean) -> Unit)? = null
+        onFinished: ((Boolean) -> Unit)? = null,
+        beforeInstall: (() -> Boolean)? = null
     ) {
         if (!busy.compareAndSet(false, true)) {
             onStatus("Update already running")
@@ -165,6 +171,7 @@ object OtaUpdater {
                 } finally {
                     conn.disconnect()
                 }
+                if (beforeInstall != null && !beforeInstall()) throw IOException("deferred")
                 onStatus("Installing OTA…")
                 val err = installApkSilently(context, dest, expectedSha256)
                 onStatus(if (err == null) "OTA Restarting…" else "OTA Err: $err")

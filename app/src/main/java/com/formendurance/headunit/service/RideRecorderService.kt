@@ -32,6 +32,8 @@ import com.formendurance.headunit.model.RidePhase
 import com.formendurance.headunit.model.RideRecord
 import com.formendurance.headunit.model.RideSubtype
 import com.formendurance.headunit.model.RideTotals
+import com.formendurance.headunit.model.SensorRole
+import com.formendurance.headunit.model.StartPrompt
 import com.formendurance.headunit.model.SyncedWorkout
 import com.formendurance.headunit.model.WorkoutProgress
 import com.formendurance.headunit.sensors.BarometerTracker
@@ -47,6 +49,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.math.floor
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
@@ -222,8 +225,55 @@ class RideRecorderService : Service() {
     private var activeWorkoutName: String? = null
     private var activeIntervals: List<FlatInterval> = emptyList()
     private var workoutElapsedSec = 0
-    private var lastStepIndex = -1
+    private var workoutLaps: WorkoutLaps = WorkoutLaps.None
+    private var autoLap: AutoLap = AutoLap.Off
     private var hadRadarThreat = false
+
+    /**
+     * Where a workout ride is, as far as its laps go: each step is one lap (see [advanceWorkout]).
+     * Set at every ride start (A11).
+     */
+    private sealed class WorkoutLaps {
+        /** No workout on this ride. */
+        object None : WorkoutLaps()
+        /** In step [index]; its lap closes when the step ends. */
+        data class InStep(val index: Int) : WorkoutLaps()
+        /** The last step's lap is closed (A4); riding on after the workout is one more lap. */
+        object Done : WorkoutLaps()
+    }
+
+    /** Auto-lap on a ride without a workout. [nextAtM] is the next multiple of [stepM] of ride distance. */
+    private sealed class AutoLap {
+        object Off : AutoLap()
+        data class Every(val stepM: Double, val nextAtM: Double) : AutoLap()
+    }
+
+    /**
+     * The "forgot to start?" watcher, on the [SystemClock.elapsedRealtime] clock so that the idle
+     * unit setting its own wall clock from GPS cannot move it (C10). The snapshot's [StartPrompt]
+     * is derived from this. Changed only by [setStartWatch].
+     */
+    private sealed class StartWatch {
+        object Watching : StartWatch()
+        data class Offered(val sinceAtMs: Long, val fromAtMs: Long) : StartWatch()
+        /** [lastFixAtMs] is the newest fix seen, to tell when the unit has been away for long (C19). */
+        data class Dismissed(val untilAtMs: Long, val lastFixAtMs: Long) : StartWatch()
+    }
+    private var startWatch: StartWatch = StartWatch.Watching
+
+    /** A usable GPS fix seen while no ride exists. [atMs] is on the elapsedRealtime clock. */
+    private class IdleFix(val loc: Location, val atMs: Long, val speedMps: Double, val altitudeM: Double?)
+    /** The last [FTS_BUFFER_MS] of usable idle fixes, at most one per second (C3, C8). Memory only. */
+    private val idleFixes = ArrayDeque<IdleFix>()
+
+    /** The sensor battery banner. Each role warns once per ride ([batteryWarnedRoles], D9). */
+    private sealed class BatteryNotice {
+        object None : BatteryNotice()
+        data class Showing(val text: String, val untilMs: Long) : BatteryNotice()
+    }
+    private var batteryNotice: BatteryNotice = BatteryNotice.None
+    private val batteryWarnedRoles = HashSet<SensorRole>()
+
     private val workoutMemo = WorkoutProgressMemo()
     private var cachedProfile = com.formendurance.headunit.model.AthleteProfile()
     private var cachedBatteryPct = 100
@@ -407,6 +457,10 @@ class RideRecorderService : Service() {
         handler.removeCallbacks(djiEmitRunnable)
         audioCues.releaseIdle()
         releaseWakeLock()
+        // C6: no offer survives a standby and no fix is kept through it. A dismissal does
+        // survive, or turning the screen off and on would undo it (C18).
+        idleFixes.clear()
+        if (startWatch is StartWatch.Offered) setStartWatch(StartWatch.Watching)
     }
 
     /**
@@ -543,9 +597,26 @@ class RideRecorderService : Service() {
         workout: SyncedWorkout?,
         course: com.formendurance.headunit.model.SyncedCourse? = null,
         rideSubtype: String? = null
+    ) = beginRide(workout, course, rideSubtype, backfill = emptyList())
+
+    /**
+     * Starts a ride. [backfill] is the riding seen before the rider accepted "forgot to start?"
+     * ([acceptForgottenStart]), each fix with its wall-clock time: strictly increasing, one per
+     * second, all before now. The ride then starts at the first of them.
+     */
+    private fun beginRide(
+        workout: SyncedWorkout?,
+        course: com.formendurance.headunit.model.SyncedCourse?,
+        rideSubtype: String?,
+        backfill: List<Pair<IdleFix, Long>>
     ) {
         // Starting over would wipe the ride in progress and truncate its crash-recovery journal.
         if (isRecording) return
+        // C4: any start ends the watcher; it starts again from nothing after this ride.
+        idleFixes.clear()
+        setStartWatch(StartWatch.Watching)
+        batteryWarnedRoles.clear() // D11
+        batteryNotice = BatteryNotice.None
         // A ride cannot run on sleeping sensors: without this, one started while in standby
         // recorded no GPS and never ticked, for its whole length.
         wakeFromStandby()
@@ -607,9 +678,16 @@ class RideRecorderService : Service() {
         activeWorkoutName = workout?.name
         activeIntervals = workout?.flatten(profile.ftpWatts) ?: emptyList()
         workoutElapsedSec = 0
-        lastStepIndex = 0
+        // A1: the first step is already running; its lap is the one opened at the start.
+        workoutLaps = if (activeIntervals.isNotEmpty()) WorkoutLaps.InStep(0) else WorkoutLaps.None
         hadRadarThreat = false
+        // Before the journal starts, so the ride's start time is the first buffered fix (C9).
+        if (backfill.isNotEmpty()) replayForgottenStart(backfill)
+        // After the backfill, so the grid counts its distance as ride distance. Off with a workout (B2).
+        autoLap = autoLapFor(store.autoLapKm)
         journal.begin(startedAtMs, activeWorkoutName, profile.ftpWatts)
+        // C14: the buffered minutes reach the crash journal now, not 30 s from now.
+        if (backfill.isNotEmpty()) flushJournal(force = true)
 
         acquireWakeLock()
         audioCues.intervalStartWork()
@@ -670,6 +748,7 @@ class RideRecorderService : Service() {
         activeFuelMsg = null
         crash = CrashAlert.None
         crashDetector.cancelAlert()
+        batteryNotice = BatteryNotice.None // D10
         emitSnapshot()
     }
 
@@ -718,7 +797,9 @@ class RideRecorderService : Service() {
         val endMs = (ride as? RideState.Finishing)?.atMs ?: System.currentTimeMillis()
         (ride as? RideState.Stopped)?.let { addPause(it.sinceMs, endMs) }
 
-        closeCurrentLap(endMs, trigger = 7)
+        // A5: the same rule as the summary, so the saved laps are the ones the rider read. A
+        // workout step or auto-lap that closed on the last recorded second leaves nothing after it.
+        if (lapStartRecordIdx < records.size || laps.isEmpty()) closeCurrentLap(endMs, trigger = 7)
 
         val profile = store.loadProfile()
         val totals = computeTotals(endMs, profile)
@@ -782,6 +863,9 @@ class RideRecorderService : Service() {
         activeTurnText = null
         activeWorkoutName = null
         activeIntervals = emptyList()
+        workoutLaps = WorkoutLaps.None
+        autoLap = AutoLap.Off
+        batteryNotice = BatteryNotice.None // D11
         releaseWakeLock()
         emitSnapshot()
         return rideId
@@ -981,6 +1065,9 @@ class RideRecorderService : Service() {
         lastGpsFixMs = 0L
         activeWorkoutName = null
         activeIntervals = emptyList()
+        workoutLaps = WorkoutLaps.None
+        autoLap = AutoLap.Off
+        batteryNotice = BatteryNotice.None // D11
         records.clear()
         journalFlushedIdx = 0
         clearTrackPreview()
@@ -1049,6 +1136,8 @@ class RideRecorderService : Service() {
             else -> 0.0
         }
         crashDetector.onSpeed(speedMps)
+        // C7: only the fixes the idle GPS delivers anyway; nothing asks for more.
+        if (!isRecording) watchForForgottenStart(loc, speedMps)
 
         // [lastGpsLoc] is the anchor distance is measured from. While nothing is being recorded
         // it simply follows the rider, so stopping, pausing or coasting never adds a jump later.
@@ -1072,16 +1161,7 @@ class RideRecorderService : Service() {
 
         distanceM += d
         if (speedMps > maxSpeedMps) maxSpeedMps = speedMps
-
-        // Lightweight breadcrumb trail: one point per ~10 m travelled. The distance is summed
-        // across fixes; testing a single 1 Hz hop against 10 m only ever passed above 36 km/h.
-        distSinceCrumbM += d
-        if (trackPreview.isEmpty() || distSinceCrumbM >= 10.0) {
-            distSinceCrumbM = 0.0
-            trackPreview += Pair(loc.latitude, loc.longitude)
-            if (trackPreview.size > 1200) trackPreview.removeAt(0)
-            trackPreviewVersion++
-        }
+        addTrackCrumb(d, loc)
 
         val alt = barometer.currentAltitudeM ?: if (loc.hasAltitude()) loc.altitude else null
         if (alt != null) {
@@ -1096,6 +1176,209 @@ class RideRecorderService : Service() {
                 gradeRefDistM = distanceM
             }
         }
+    }
+
+    /**
+     * Lightweight breadcrumb trail: one point per ~10 m travelled. The distance is summed
+     * across fixes; testing a single 1 Hz hop against 10 m only ever passed above 36 km/h.
+     */
+    private fun addTrackCrumb(d: Double, loc: Location) {
+        distSinceCrumbM += d
+        if (trackPreview.isEmpty() || distSinceCrumbM >= 10.0) {
+            distSinceCrumbM = 0.0
+            trackPreview += Pair(loc.latitude, loc.longitude)
+            if (trackPreview.size > 1200) trackPreview.removeAt(0)
+            trackPreviewVersion++
+        }
+    }
+
+    // ── "Forgot to start?" ────────────────────────────────────────────────────
+
+    /** A fix's time on the elapsedRealtime clock, which the wall-clock setting cannot move (C10). */
+    private fun fixAtMs(loc: Location): Long =
+        if (loc.elapsedRealtimeNanos > 0L) loc.elapsedRealtimeNanos / 1_000_000L else SystemClock.elapsedRealtime()
+
+    /** Wall-clock time of a moment on the elapsedRealtime clock, as of now. */
+    private fun wallTimeOf(atMs: Long): Long = System.currentTimeMillis() - (SystemClock.elapsedRealtime() - atMs)
+
+    /** Keeps the idle fix buffer and moves the watcher on. Called for every fix while no ride exists. */
+    private fun watchForForgottenStart(loc: Location, speed: Double) {
+        if (sensorPower == SensorPower.STANDBY) return // C6
+        if (store.selectedRideType == RideSubtype.INDOOR.key) {
+            // C5: never indoors. A dismissal is left alone; an offer goes.
+            idleFixes.clear()
+            if (startWatch is StartWatch.Offered) setStartWatch(StartWatch.Watching)
+            return
+        }
+        if (loc.accuracy > FTS_USABLE_ACCURACY_M) return // C2
+        val at = fixAtMs(loc)
+        val last = idleFixes.lastOrNull()
+        if (last != null && at <= last.atMs) return // C3: a repeat or an older fix
+        // C3: one fix per second, the newest, so "60 of 75 seconds" counts seconds, not fixes.
+        if (last != null && at / 1000L == last.atMs / 1000L) idleFixes.removeLast()
+        val alt = barometer.currentAltitudeM ?: if (loc.hasAltitude()) loc.altitude else null
+        idleFixes.addLast(IdleFix(loc, at, speed, alt))
+        while (idleFixes.first().atMs < at - FTS_BUFFER_MS) idleFixes.removeFirst() // C8
+
+        val next = when (val s = startWatch) {
+            is StartWatch.Watching ->
+                if (ridingSeen(at)) StartWatch.Offered(sinceAtMs = at, fromAtMs = ridingBeganAtMs()) else s
+            is StartWatch.Offered -> when {
+                stoppedForMs(at) >= FTS_STOP_MS -> StartWatch.Watching // C16
+                // C15: what can be kept starts no earlier than the oldest fix still buffered.
+                else -> s.copy(fromAtMs = maxOf(s.fromAtMs, idleFixes.first().atMs))
+            }
+            is StartWatch.Dismissed -> when {
+                at - s.lastFixAtMs >= FTS_FORGET_MS -> StartWatch.Watching // C19
+                // C18: 15 minutes, then a 2-minute stop that lies wholly after them.
+                at - FTS_STOP_MS >= s.untilAtMs && stoppedForMs(at) >= FTS_STOP_MS -> StartWatch.Watching
+                else -> s.copy(lastFixAtMs = at)
+            }
+        }
+        setStartWatch(next)
+    }
+
+    /** The one place [startWatch] changes. A change the rider can see is shown at once. */
+    private fun setStartWatch(next: StartWatch) {
+        if (next == startWatch) return
+        val visibleChange = (next is StartWatch.Offered) != (startWatch is StartWatch.Offered)
+        startWatch = next
+        if (visibleChange) emitSnapshot()
+    }
+
+    /** C1, C2: at least 60 separate seconds of the last 75 at riding speed (and not vehicle speed). */
+    private fun ridingSeen(nowAtMs: Long): Boolean {
+        var riding = 0
+        for (f in idleFixes) {
+            if (f.atMs > nowAtMs - FTS_WINDOW_MS && f.speedMps >= FTS_RIDING_MPS && f.speedMps <= FTS_VEHICLE_MPS) riding++
+        }
+        return riding >= FTS_RIDING_SEC
+    }
+
+    /**
+     * How long the rider has been still (every fix under 1 m/s) up to [nowAtMs], counting only
+     * stretches GPS actually saw: a gap of more than [FTS_MAX_GAP_MS] ends the count (C18).
+     */
+    private fun stoppedForMs(nowAtMs: Long): Long {
+        var earliest = nowAtMs
+        var newer: IdleFix? = null
+        for (i in idleFixes.indices.reversed()) {
+            val f = idleFixes[i]
+            if (f.speedMps >= FTS_STILL_MPS) break
+            if (newer != null && newer.atMs - f.atMs > FTS_MAX_GAP_MS) break
+            if (newer == null && nowAtMs - f.atMs > FTS_MAX_GAP_MS) break
+            earliest = f.atMs
+            newer = f
+        }
+        return nowAtMs - earliest
+    }
+
+    /**
+     * C20: the riding began at the first moving fix after the last stop of [FTS_START_STILL_MS] or
+     * more, or after the last GPS gap, or at the oldest fix kept. Walks back from the newest fix;
+     * a stop at the newest end (the rider halted just now) is stepped over, not taken as the start.
+     */
+    private fun ridingBeganAtMs(): Long {
+        var startAtMs: Long? = null
+        var stillNewestAtMs: Long? = null
+        for (i in idleFixes.indices.reversed()) {
+            val f = idleFixes[i]
+            if (i < idleFixes.lastIndex && idleFixes[i + 1].atMs - f.atMs > FTS_MAX_GAP_MS) break
+            if (f.speedMps >= FTS_STILL_MPS) {
+                startAtMs = f.atMs
+                stillNewestAtMs = null
+            } else if (startAtMs != null) {
+                val since = stillNewestAtMs ?: f.atMs
+                stillNewestAtMs = since
+                if (since - f.atMs >= FTS_START_STILL_MS) break
+            }
+        }
+        return startAtMs ?: idleFixes.last().atMs
+    }
+
+    /**
+     * Starts the ride the rider forgot to start, the same way the Start button does (selected
+     * route and ride type, no workout), keeping the riding seen since it began. Returns false,
+     * and starts nothing, when there is no offer open (it was just withdrawn) or a ride exists (C17).
+     */
+    fun acceptForgottenStart(): Boolean {
+        val offer = startWatch as? StartWatch.Offered ?: return false
+        if (isRecording || store.selectedRideType == RideSubtype.INDOOR.key) return false
+        // C9, C10: wall times worked out once, now, from the monotonic clock; then only fixes in
+        // strictly later FIT seconds, and none in the current second, so the first live sample
+        // (a second from now) is later still.
+        val nowWall = System.currentTimeMillis()
+        val wallOffsetMs = nowWall - SystemClock.elapsedRealtime()
+        val nowWallSec = nowWall / 1000L
+        val backfill = ArrayList<Pair<IdleFix, Long>>()
+        for (f in idleFixes) {
+            if (f.atMs < offer.fromAtMs) continue
+            val wall = f.atMs + wallOffsetMs
+            val sec = wall / 1000L
+            if (sec >= nowWallSec) continue
+            val prevSec = backfill.lastOrNull()?.second?.div(1000L)
+            if (prevSec != null && sec <= prevSec) continue
+            backfill += Pair(f, wall)
+        }
+        val courseId = store.selectedCourseId
+        val course = courseId?.let { id -> store.loadCourses().firstOrNull { it.id == id } }
+        beginRide(workout = null, course = course, rideSubtype = store.selectedRideType, backfill = backfill)
+        return isRecording
+    }
+
+    /** The rider said no: not again for 15 minutes, nor until they have stopped for 2 minutes after that (C18). */
+    fun dismissForgottenStart() {
+        if (startWatch !is StartWatch.Offered) return
+        val now = SystemClock.elapsedRealtime()
+        setStartWatch(StartWatch.Dismissed(untilAtMs = now + FTS_DISMISS_MS, lastFixAtMs = idleFixes.lastOrNull()?.atMs ?: now))
+    }
+
+    /**
+     * Turns the buffered fixes into the ride's first records, as if it had been recording all
+     * along (GPS data only, C21). Called by [beginRide] after it has reset the ride.
+     */
+    private fun replayForgottenStart(backfill: List<Pair<IdleFix, Long>>) {
+        startedAtMs = backfill.first().second // C9: the ride starts at the first buffered fix
+        lapStartMs = startedAtMs
+        var anchor = backfill.first().first
+        for ((i, pair) in backfill.withIndex()) {
+            val (f, wall) = pair
+            if (i > 0) {
+                // C11: the same filters as live riding in [onGpsFix].
+                val d = anchor.loc.distanceTo(f.loc).toDouble()
+                if (d >= 1.0) {
+                    val dtSec = ((f.atMs - anchor.atMs) / 1000.0).coerceIn(0.5, 30.0)
+                    val impliedMps = d / dtSec
+                    anchor = f
+                    if (!(impliedMps > 38.0 || (f.speedMps < 0.8 && impliedMps < 1.2))) {
+                        distanceM += d
+                        if (f.speedMps > maxSpeedMps) maxSpeedMps = f.speedMps
+                        addTrackCrumb(d, f.loc)
+                    }
+                }
+            }
+            if (trackPreview.isEmpty()) addTrackCrumb(0.0, f.loc)
+            // C12: one record and one moving second per buffered second, in the lap's totals too.
+            movingSec++
+            lapStats.add(f.loc.latitude, f.loc.longitude, f.speedMps, null, null, null)
+            records += RideRecord(
+                tMs = wall,
+                lat = f.loc.latitude,
+                lon = f.loc.longitude,
+                distanceM = distanceM,
+                speedMps = f.speedMps,
+                altitudeM = f.altitudeM,
+                gradePercent = null,
+                heartRateBpm = null,
+                cadenceRpm = null,
+                powerWatts = null
+            )
+        }
+        // C11: the first live fix measures from the last buffered one, so nothing is lost at the join.
+        lastGpsLoc = anchor.loc
+        lastGpsFixMs = if (anchor.loc.elapsedRealtimeNanos > 0L) anchor.loc.elapsedRealtimeNanos / 1_000_000L else 0L
+        // C13: the grade window starts here, not at distance 0 with today's altitude.
+        gradeRefDistM = distanceM
     }
 
     /**
@@ -1201,22 +1484,8 @@ class RideRecorderService : Service() {
 
         if (isAccumulating) {
             movingSec++
-            if (activeIntervals.isNotEmpty()) {
-                workoutElapsedSec++
-                val wp = buildWorkoutProgress()
-                if (wp != null && !wp.finished) {
-                    if (wp.stepRemainingSec in 1..3) audioCues.intervalCountdown()
-                    if (wp.currentIndex != lastStepIndex) {
-                        lastStepIndex = wp.currentIndex
-                        val phase = wp.current?.phase?.lowercase() ?: ""
-                        if (phase == "recovery" || phase == "cooldown" || phase == "rest") {
-                            audioCues.intervalStartRecovery()
-                        } else {
-                            audioCues.intervalStartWork()
-                        }
-                    }
-                }
-            }
+            // A6: steps move on recorded seconds only, as this whole block does.
+            val stepLapTrigger = advanceWorkout()
 
             // Only a current fix says where the rider is; an old one would pin them to the
             // place they lost signal.
@@ -1267,8 +1536,9 @@ class RideRecorderService : Service() {
             if (cad != null) { cadSum += cad; cadCount++; if (cad > maxCad) maxCad = cad }
 
             lapStats.add(loc?.latitude, loc?.longitude, speedMps, pwr, hr, cad)
+            val sampleMs = System.currentTimeMillis()
             records += RideRecord(
-                tMs = System.currentTimeMillis(),
+                tMs = sampleMs,
                 lat = loc?.latitude,
                 lon = loc?.longitude,
                 distanceM = distanceM,
@@ -1280,12 +1550,21 @@ class RideRecorderService : Service() {
                 powerWatts = pwr,
                 leftPercent = bleSensors.leftBalancePct
             )
-            flushJournal()
+            // A2, B6: a step or auto-lap closes after this second's sample, so it belongs to the
+            // lap that is ending and each step lap holds exactly its step's seconds.
+            val lapTrigger = stepLapTrigger ?: autoLapDue()
+            if (lapTrigger != null) {
+                closeCurrentLap(sampleMs, lapTrigger)
+                flushJournal(force = true) // A9, B9: the lap reaches the crash journal now
+            } else {
+                flushJournal()
+            }
         } else if (isRecording) {
             // Stopped (paused, auto-paused or on the summary): the W' tank keeps refilling at
             // zero power. This adds no moving time and no work.
             analytics.recoverWhileStopped()
         }
+        if (isRecording) checkSensorBatteries()
         emitSnapshot()
     }
 
@@ -1394,6 +1673,86 @@ class RideRecorderService : Service() {
         lapStartAscentM = barometer.totalAscentM
         lapStartDescentM = barometer.totalDescentM
         lapStats.reset()
+    }
+
+    /**
+     * Moves the workout on by one recorded second, plays the step cues, and says when a step has
+     * just ended so the tick closes its lap (FIT lap_trigger time, A10). Null on a free ride and
+     * once the workout is over (A3, A4).
+     */
+    private fun advanceWorkout(): Int? {
+        val at = workoutLaps as? WorkoutLaps.InStep ?: return null
+        workoutElapsedSec++
+        val wp = buildWorkoutProgress() ?: return null
+        if (wp.finished) {
+            // A3: the last step closes its lap here, once (A4); riding on is the next lap.
+            workoutLaps = WorkoutLaps.Done
+            return LAP_TRIGGER_TIME
+        }
+        if (wp.stepRemainingSec in 1..3) audioCues.intervalCountdown()
+        // A8: a jump over zero-length steps is still one step change and one lap.
+        if (wp.currentIndex == at.index) return null
+        workoutLaps = WorkoutLaps.InStep(wp.currentIndex)
+        val phase = wp.current?.phase?.lowercase() ?: ""
+        if (phase == "recovery" || phase == "cooldown" || phase == "rest") {
+            audioCues.intervalStartRecovery()
+        } else {
+            audioCues.intervalStartWork()
+        }
+        return LAP_TRIGGER_TIME
+    }
+
+    /**
+     * Auto-lap for the ride in progress from [km]. Off on any ride with a workout, also once the
+     * workout is over (B2). The next lap is at the next multiple above the distance ridden so
+     * far, so turning it on mid-ride never cuts laps for multiples already passed (B7).
+     */
+    private fun autoLapFor(km: Int): AutoLap {
+        if (km <= 0 || workoutLaps !is WorkoutLaps.None) return AutoLap.Off
+        val stepM = km * 1000.0
+        return AutoLap.Every(stepM, nextMultipleAbove(distanceM, stepM))
+    }
+
+    private fun nextMultipleAbove(distM: Double, stepM: Double): Double = (floor(distM / stepM) + 1.0) * stepM
+
+    /**
+     * Distance lap due this second (FIT lap_trigger distance, B10), or null. A manual lap does
+     * not touch the grid (B3). A jump past several multiples cuts one lap and moves on to the
+     * next multiple above the distance (B4). Only called for a recorded second (B5).
+     */
+    private fun autoLapDue(): Int? {
+        val a = autoLap as? AutoLap.Every ?: return null
+        if (distanceM < a.nextAtM) return null
+        autoLap = a.copy(nextAtM = nextMultipleAbove(distanceM, a.stepM))
+        return LAP_TRIGGER_DISTANCE
+    }
+
+    /** The rider's auto-lap distance in km, one of [LocalStore.autoLapKmChoices]; 0 is off. */
+    val autoLapKm: Int get() = store.autoLapKm
+
+    /** Changes the auto-lap distance. Applies to the ride in progress from its current distance (B7). */
+    fun setAutoLapKm(km: Int) {
+        store.autoLapKm = km // B1: anything but 0, 1, 5 or 10 is stored as off
+        if (isRecording) autoLap = autoLapFor(store.autoLapKm)
+        emitSnapshot()
+    }
+
+    /**
+     * D9: the first time a sensor's battery is at or below [LOW_SENSOR_BATTERY_PCT] on this ride
+     * (at the start, or when it drops), one line lists every low sensor, lowest first. Each role
+     * warns once per ride. The line shows for [BATTERY_NOTICE_MS] (D10).
+     */
+    private fun checkSensorBatteries() {
+        val now = System.currentTimeMillis()
+        val low = bleSensors.batteryLevels.filter { it.value <= LOW_SENSOR_BATTERY_PCT }
+        if (low.keys.any { it !in batteryWarnedRoles }) {
+            batteryWarnedRoles += low.keys
+            val text = low.entries.sortedBy { it.value }.joinToString(" · ") { "${it.key.label} ${it.value} %" }
+            batteryNotice = BatteryNotice.Showing(text, now + BATTERY_NOTICE_MS)
+        } else {
+            val n = batteryNotice
+            if (n is BatteryNotice.Showing && now >= n.untilMs) batteryNotice = BatteryNotice.None
+        }
     }
 
     private fun computeNormalizedPower(): Int? =
@@ -1514,7 +1873,15 @@ class RideRecorderService : Service() {
                 hrSparkline = getHrSparkline(),
                 elevationSparkline = getElevationSparkline(),
                 trackPreview = trackPreviewSnapshot(),
-                batteryPercent = readBatteryPercent()
+                batteryPercent = readBatteryPercent(),
+                // C4: never anything but None while a ride exists, summary included.
+                startPrompt = if (isRecording) StartPrompt.None else when (val s = startWatch) {
+                    is StartWatch.Watching -> StartPrompt.None
+                    is StartWatch.Offered -> StartPrompt.Offered(sinceMs = wallTimeOf(s.sinceAtMs), bufferedFromMs = wallTimeOf(s.fromAtMs))
+                    is StartWatch.Dismissed -> StartPrompt.Dismissed(untilMs = wallTimeOf(s.untilAtMs))
+                },
+                sensorBatteries = bleSensors.batteryLevels,
+                sensorBatteryWarning = if (isRecording) (batteryNotice as? BatteryNotice.Showing)?.text else null
             )
         )
     }
@@ -1673,5 +2040,32 @@ class RideRecorderService : Service() {
         const val IDLE_TICK_MS = 2_000L
         /** Recorded seconds per journal write. */
         const val JOURNAL_BATCH_SEC = 30
+
+        /** FIT lap_trigger values for the laps the recorder cuts on its own. */
+        const val LAP_TRIGGER_TIME = 1
+        const val LAP_TRIGGER_DISTANCE = 2
+
+        // "Forgot to start?" (see docs/RIDE-ASSISTS.md, C).
+        /** Worse than this many metres is not a usable fix; the recorder's own distance limit. */
+        const val FTS_USABLE_ACCURACY_M = 25f
+        const val FTS_RIDING_MPS = 4.0
+        /** Faster than this is a car on an open road, not a rider. */
+        const val FTS_VEHICLE_MPS = 25.0
+        const val FTS_WINDOW_MS = 75_000L
+        const val FTS_RIDING_SEC = 60
+        const val FTS_BUFFER_MS = 3 * 60_000L
+        const val FTS_STILL_MPS = 1.0
+        const val FTS_STOP_MS = 2 * 60_000L
+        /** A stop this long before the riding means the riding began after it. */
+        const val FTS_START_STILL_MS = 10_000L
+        /** Longer than this without a fix is not a stretch GPS saw. */
+        const val FTS_MAX_GAP_MS = 15_000L
+        const val FTS_DISMISS_MS = 15 * 60_000L
+        /** This long without a single fix and the ride the rider dismissed is over. */
+        const val FTS_FORGET_MS = 30 * 60_000L
+
+        /** A sensor battery at or below this percent is called out. */
+        const val LOW_SENSOR_BATTERY_PCT = 15
+        const val BATTERY_NOTICE_MS = 30_000L
     }
 }

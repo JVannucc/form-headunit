@@ -81,6 +81,7 @@ class LocalStore(context: Context) {
         /** The service and the activity each hold a LocalStore over the same files. */
         val LOCK = Any()
         const val MAX_HISTORY = 60
+        val AUTO_LAP_KM_CHOICES = listOf(0, 1, 5, 10)
     }
 
     private val dir = context.filesDir
@@ -516,6 +517,18 @@ class LocalStore(context: Context) {
     var dimOnSteady: Boolean
         get() = prefs.getBoolean("dim_on_steady", true)
         set(value) = prefs.edit().putBoolean("dim_on_steady", value).apply()
+
+    /**
+     * Auto-lap distance for rides without a workout, in km; 0 is off. Only [AUTO_LAP_KM_CHOICES]
+     * are ever returned or stored: any other value (an old build, a damaged file) reads as off,
+     * so it can never cut a lap every 0 km.
+     */
+    var autoLapKm: Int
+        get() = prefs.getInt("auto_lap_km", 0).takeIf { it in AUTO_LAP_KM_CHOICES } ?: 0
+        set(value) = prefs.edit().putInt("auto_lap_km", value.takeIf { it in AUTO_LAP_KM_CHOICES } ?: 0).apply()
+
+    /** The auto-lap distances the rider can pick, in km, in the order to show them. */
+    val autoLapKmChoices: List<Int> get() = AUTO_LAP_KM_CHOICES
 
     fun saveTrainerLink(origin: String, code: String, secret: String) {
         prefs.edit()

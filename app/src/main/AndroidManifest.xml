@@ -93,6 +93,12 @@
             </intent-filter>
         </receiver>
 
+        <!-- Checks GitHub for a newer release, only while the unit is charging (device/AutoUpdater.kt). -->
+        <service
+            android:name=".device.AutoUpdateJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
         <receiver
             android:name=".sync.BootAndUpdateReceiver"
             android:exported="false">

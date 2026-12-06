@@ -38,7 +38,7 @@ data class RideLap(
     val maxPower: Int?,
     val normalizedPower: Int?,
     val workJoules: Long?,
-    val trigger: Int // 0 = manual, 7 = sessionEnd
+    val trigger: Int // FIT lap_trigger: 0 = manual, 1 = time (a workout step), 2 = distance (auto-lap), 7 = sessionEnd
 )
 
 data class LiveLapItem(
@@ -241,13 +241,42 @@ data class LiveRideSnapshot(
     val hrSparkline: IntArray = IntArray(0),
     val elevationSparkline: FloatArray = FloatArray(0),
     val trackPreview: List<Pair<Double, Double>> = emptyList(),
-    val batteryPercent: Int = 100
+    val batteryPercent: Int = 100,
+    /** Whether to ask the rider, who is riding without recording, if they forgot to press Start. */
+    val startPrompt: StartPrompt = StartPrompt.None,
+    /** Battery of each linked sensor that reports one, in percent. Sensors without a Battery service are absent. */
+    val sensorBatteries: Map<SensorRole, Int> = emptyMap(),
+    /** One line such as "Power meter 8 % · Heart rate 12 %", lowest first, while it should be on show. */
+    val sensorBatteryWarning: String? = null
 ) {
     // Read-only views of [phase] and [crash]. They are derived, never stored, so they cannot disagree.
     val isRecording: Boolean get() = phase != RidePhase.IDLE
     val isPaused: Boolean get() = phase == RidePhase.PAUSED
     val autoPaused: Boolean get() = phase == RidePhase.AUTO_PAUSED
     val crashDetected: Boolean get() = crash !is CrashAlert.None
+}
+
+/**
+ * The "Forgot to start?" offer. Times are wall-clock milliseconds, for display.
+ * Only ever something other than [None] while no ride exists.
+ */
+sealed class StartPrompt {
+    object None : StartPrompt()
+    /** Riding was seen from [sinceMs]; accepting keeps the riding recorded from [bufferedFromMs]. */
+    data class Offered(val sinceMs: Long, val bufferedFromMs: Long) : StartPrompt()
+    /** The rider said no. Not offered again before [untilMs], nor until they have stopped for 2 minutes after it. */
+    data class Dismissed(val untilMs: Long) : StartPrompt()
+}
+
+/** The sensors whose battery is read. [key] is the role name the sensor manager uses for the link. */
+enum class SensorRole(val key: String, val label: String) {
+    HEART_RATE("hr", "Heart rate"),
+    POWER("pwr", "Power meter"),
+    SPEED_CADENCE("csc", "Speed/cadence");
+
+    companion object {
+        fun fromKey(key: String): SensorRole? = values().firstOrNull { it.key == key }
+    }
 }
 
 /** Where the rider is along the route they chose for this ride. */

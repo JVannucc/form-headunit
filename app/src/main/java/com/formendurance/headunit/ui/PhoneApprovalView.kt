@@ -10,8 +10,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 /**
- * Full-screen question shown when a phone the unit has not met asks to connect: a dim scrim
- * with a bottom card, "Allow this phone?", the phone's name and two big buttons. Add it on top
+ * Full-screen yes/no question: a dim scrim with a bottom card and two big buttons. Used when a
+ * phone the unit has not met asks to connect ("Allow this phone?") and when the rider seems to be
+ * riding without recording ("Forgot to start?"). Add it on top
  * of the other overlays; it takes every touch while it is open so nothing behind it is pressed
  * by accident, and it only closes when the rider chooses (or [dismiss] is called because the
  * phone went away).
@@ -21,11 +22,27 @@ class PhoneApprovalView(context: Context) : FrameLayout(context) {
     /** What the overlay is doing. The one value everything on screen is drawn from. */
     private sealed class State {
         object Hidden : State()
-        class Asking(val phoneName: String, val decide: (Boolean) -> Unit) : State()
+        class Asking(val question: Question, val decide: (Boolean) -> Unit) : State()
     }
+
+    /** The words on the card. */
+    data class Question(
+        val eyebrow: String,
+        val title: String,
+        val subject: String,
+        val detail: String,
+        val yes: String,
+        val no: String
+    )
 
     private var state: State = State.Hidden
 
+    /** A question is on screen. */
+    val isAsking: Boolean get() = state is State.Asking
+
+    private val eyebrowText: TextView
+    private val titleText: TextView
+    private val detailText: TextView
     private val nameText: TextView
     private val allowButton: Button
     private val refuseButton: Button
@@ -52,24 +69,20 @@ class PhoneApprovalView(context: Context) : FrameLayout(context) {
             isFocusable = true
         }
 
-        card.addView(
-            TextView(context).apply {
-                text = "PHONE REQUEST"
-                setTextColor(FormTheme.MUTED)
-                textSize = 10f
-                letterSpacing = 0.12f
-                typeface = FormTheme.fontBold
-            }
-        )
-        card.addView(
-            TextView(context).apply {
-                text = "Allow this phone?"
-                setTextColor(FormTheme.INK)
-                textSize = 24f
-                typeface = FormTheme.fontBold
-                setPadding(0, dp(6), 0, 0)
-            }
-        )
+        eyebrowText = TextView(context).apply {
+            setTextColor(FormTheme.MUTED)
+            textSize = 10f
+            letterSpacing = 0.12f
+            typeface = FormTheme.fontBold
+        }
+        card.addView(eyebrowText)
+        titleText = TextView(context).apply {
+            setTextColor(FormTheme.INK)
+            textSize = 24f
+            typeface = FormTheme.fontBold
+            setPadding(0, dp(6), 0, 0)
+        }
+        card.addView(titleText)
         nameText = TextView(context).apply {
             setTextColor(FormTheme.INK)
             textSize = 18f
@@ -78,18 +91,15 @@ class PhoneApprovalView(context: Context) : FrameLayout(context) {
             setPadding(0, dp(10), 0, 0)
         }
         card.addView(nameText)
-        card.addView(
-            TextView(context).apply {
-                text = "It will be able to read your rides and change your settings."
-                setTextColor(FormTheme.MUTED)
-                textSize = 14f
-                typeface = FormTheme.fontRegular
-                setPadding(0, dp(6), 0, dp(18))
-            }
-        )
+        detailText = TextView(context).apply {
+            setTextColor(FormTheme.MUTED)
+            textSize = 14f
+            typeface = FormTheme.fontRegular
+            setPadding(0, dp(6), 0, dp(18))
+        }
+        card.addView(detailText)
 
         allowButton = Button(context).apply {
-            text = "Allow"
             isAllCaps = false
             setTextColor(FormTheme.BLACK)
             textSize = 17f
@@ -101,7 +111,6 @@ class PhoneApprovalView(context: Context) : FrameLayout(context) {
             setOnClickListener { choose(true) }
         }
         refuseButton = Button(context).apply {
-            text = "Not this phone"
             isAllCaps = false
             setTextColor(FormTheme.INK)
             textSize = 16f
@@ -129,9 +138,22 @@ class PhoneApprovalView(context: Context) : FrameLayout(context) {
         render()
     }
 
-    /** Opens the question. [decide] is called once, with the rider's answer, then the card closes. */
-    fun show(phoneName: String, decide: (Boolean) -> Unit) {
-        state = State.Asking(phoneName, decide)
+    /** Opens the phone question. [decide] is called once, with the rider's answer, then the card closes. */
+    fun show(phoneName: String, decide: (Boolean) -> Unit) = ask(
+        Question(
+            eyebrow = "PHONE REQUEST",
+            title = "Allow this phone?",
+            subject = phoneName,
+            detail = "It will be able to read your rides and change your settings.",
+            yes = "Allow",
+            no = "Not this phone"
+        ),
+        decide
+    )
+
+    /** Opens any question. [decide] is called once, with the rider's answer, then the card closes. */
+    fun ask(question: Question, decide: (Boolean) -> Unit) {
+        state = State.Asking(question, decide)
         render()
     }
 
@@ -154,7 +176,13 @@ class PhoneApprovalView(context: Context) : FrameLayout(context) {
         when (val s = state) {
             is State.Hidden -> visibility = View.GONE
             is State.Asking -> {
-                nameText.text = s.phoneName
+                val q = s.question
+                eyebrowText.text = q.eyebrow
+                titleText.text = q.title
+                nameText.text = q.subject
+                detailText.text = q.detail
+                allowButton.text = q.yes
+                refuseButton.text = q.no
                 visibility = View.VISIBLE
                 bringToFront()
             }

@@ -16,6 +16,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import com.formendurance.headunit.model.RadarTarget
+import com.formendurance.headunit.model.SensorRole
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -48,6 +49,9 @@ class BleSensorManager(private val context: Context) {
 
         val UUID_CSC_SERVICE: UUID = UUID.fromString("00001816-0000-1000-8000-00805f9b34fb")
         val UUID_CSC_MEAS: UUID = UUID.fromString("00002a5b-0000-1000-8000-00805f9b34fb")
+
+        val UUID_BATTERY_SERVICE: UUID = UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb")
+        val UUID_BATTERY_LEVEL: UUID = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb")
 
         // De-facto Bike Radar BLE service (Garmin Varia RTL515, Magene L508, Bryton, etc.)
         val UUID_VARIA_SERVICE: UUID = UUID.fromString("6a4e3200-667b-11e3-949a-0800200c9a66")
@@ -124,7 +128,23 @@ class BleSensorManager(private val context: Context) {
     val connectedAddresses: Set<String>
         get() = activeConnectedKeys.map { it.substringAfter(':') }.toSet()
 
-    fun activeHeartRate(): Int? = if (System.currentTimeMillis() - lastHrAtMs < 6_000L) heartRateBpm else null
+    // Battery percent per link ("pwr:<address>"), written on Bluetooth threads (D13). Only links
+    // whose sensor has the Battery service ever get an entry (D5); a link's entry goes when it drops (D7).
+    private val batteryByKey = ConcurrentHashMap<String, Int>()
+
+    /** Battery per sensor role, the lowest when two sensors of one role are linked (D8). */
+    val batteryLevels: Map<SensorRole, Int>
+        get() {
+            val out = HashMap<SensorRole, Int>()
+            for ((key, pct) in batteryByKey) {
+                val role = SensorRole.fromKey(key.substringBefore(':')) ?: continue
+                val cur = out[role]
+                if (cur == null || pct < cur) out[role] = pct
+            }
+            return out
+        }
+
+    fun activeHeartRate(): Int? =if (System.currentTimeMillis() - lastHrAtMs < 6_000L) heartRateBpm else null
     fun activePower(): Int? = if (System.currentTimeMillis() - lastPwrAtMs < 4_000L) powerWatts else null
     fun activeCadence(): Int? = if (System.currentTimeMillis() - lastCadAtMs < 4_000L) cadenceRpm else null
     fun activeRadarTargets(): List<RadarTarget> =
@@ -269,6 +289,7 @@ class BleSensorManager(private val context: Context) {
         gatts.values.forEach { runCatching { it.close() } }
         gatts.clear()
         activeConnectedKeys.clear()
+        batteryByKey.clear()
         synchronized(crankLock) {
             crankStates.clear()
             recomputeCadence(System.currentTimeMillis())
@@ -302,8 +323,16 @@ class BleSensorManager(private val context: Context) {
         mainHandler.postDelayed(r, delayMs)
     }
 
+    /** One GATT request on a link. Android drops a second request made before the first is answered. */
+    private sealed class GattOp {
+        /** Turn on notifications: answered by onDescriptorWrite. */
+        data class Subscribe(val ch: BluetoothGattCharacteristic) : GattOp()
+        /** Read once: answered by onCharacteristicRead. */
+        data class Read(val ch: BluetoothGattCharacteristic) : GattOp()
+    }
+
     private fun createCallback(role: String, key: String, address: String, immediate: Boolean) = object : BluetoothGattCallback() {
-        private val notifyQueue = ArrayDeque<BluetoothGattCharacteristic>()
+        private val opQueue = ArrayDeque<GattOp>()
 
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
@@ -314,6 +343,7 @@ class BleSensorManager(private val context: Context) {
                 gatt.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                 activeConnectedKeys -= key
+                batteryByKey.remove(key) // D7: a level from a link that is gone is not this ride's
                 // Keep the crank counters while another link to the same device is still up.
                 if (activeConnectedKeys.none { it.substringAfter(':') == address }) clearCrankState(address)
                 if (status != BluetoothGatt.GATT_SUCCESS || immediate) {
@@ -328,32 +358,61 @@ class BleSensorManager(private val context: Context) {
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) return
-            notifyQueue.clear()
+            opQueue.clear()
 
-            gatt.getService(UUID_HR_SERVICE)?.getCharacteristic(UUID_HR_MEAS)?.let { notifyQueue += it }
-            gatt.getService(UUID_PWR_SERVICE)?.getCharacteristic(UUID_PWR_MEAS)?.let { notifyQueue += it }
-            gatt.getService(UUID_CSC_SERVICE)?.getCharacteristic(UUID_CSC_MEAS)?.let { notifyQueue += it }
-            gatt.getService(UUID_VARIA_SERVICE)?.getCharacteristic(UUID_VARIA_RADAR_MEAS)?.let { notifyQueue += it }
+            gatt.getService(UUID_HR_SERVICE)?.getCharacteristic(UUID_HR_MEAS)?.let { opQueue += GattOp.Subscribe(it) }
+            gatt.getService(UUID_PWR_SERVICE)?.getCharacteristic(UUID_PWR_MEAS)?.let { opQueue += GattOp.Subscribe(it) }
+            gatt.getService(UUID_CSC_SERVICE)?.getCharacteristic(UUID_CSC_MEAS)?.let { opQueue += GattOp.Subscribe(it) }
+            gatt.getService(UUID_VARIA_SERVICE)?.getCharacteristic(UUID_VARIA_RADAR_MEAS)?.let { opQueue += GattOp.Subscribe(it) }
 
             // If this is a Coospo TR70 or vendor-specific radar without standard Varia UUID, subscribe to its notify char.
-            if (role == "radar" && notifyQueue.isEmpty()) {
+            if (role == "radar" && opQueue.isEmpty()) {
                 for (svc in gatt.services) {
                     val s = svc.uuid.toString().lowercase()
                     if (s.startsWith("00001800") || s.startsWith("00001801") || s.startsWith("0000180a")) continue
                     for (ch in svc.characteristics) {
                         if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
-                            notifyQueue += ch
+                            opQueue += GattOp.Subscribe(ch)
                             break
                         }
                     }
-                    if (notifyQueue.isNotEmpty()) break
+                    if (opQueue.isNotEmpty()) break
                 }
             }
-            enableNextNotification(gatt)
+
+            // Battery last (D4): the ride's data comes first. Only HR, power and speed/cadence
+            // sensors (D12), and only when the sensor has the Battery service (D5).
+            if (SensorRole.fromKey(role) != null) {
+                gatt.getService(UUID_BATTERY_SERVICE)?.getCharacteristic(UUID_BATTERY_LEVEL)?.let { ch ->
+                    if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) opQueue += GattOp.Subscribe(ch)
+                    if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_READ) != 0) opQueue += GattOp.Read(ch)
+                }
+            }
+            runNextOp(gatt)
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-            enableNextNotification(gatt)
+            runNextOp(gatt)
+        }
+
+        @Deprecated("API < 33 callback")
+        override fun onCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            @Suppress("DEPRECATION")
+            val value: ByteArray? = characteristic.value
+            if (status == BluetoothGatt.GATT_SUCCESS && value != null) handlePacket(role, address, characteristic.uuid, value)
+            runNextOp(gatt)
+        }
+
+        // D14: Android 13 and later call this one. Its default passes on to the one above; overriding
+        // it without calling super means each read is handled once.
+        override fun onCharacteristicRead(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+            status: Int
+        ) {
+            if (status == BluetoothGatt.GATT_SUCCESS) handlePacket(role, address, characteristic.uuid, value)
+            runNextOp(gatt)
         }
 
         @Deprecated("API < 33 callback")
@@ -380,22 +439,34 @@ class BleSensorManager(private val context: Context) {
             runCatching { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_LOW_POWER) }
         }
 
-        private fun enableNextNotification(gatt: BluetoothGatt) {
-            val ch = notifyQueue.removeFirstOrNull()
-            if (ch == null) {
-                slowDownLink(gatt)
-                return
+        /**
+         * Starts the next queued request, called again from that request's answer, so one is in
+         * flight at a time (D1). A request Android refuses to start gets no answer, so the queue
+         * moves straight on (D2). With nothing left the link is slowed down, once (D3).
+         */
+        private fun runNextOp(gatt: BluetoothGatt) {
+            while (true) {
+                val op = opQueue.removeFirstOrNull()
+                if (op == null) {
+                    slowDownLink(gatt)
+                    return
+                }
+                val started = when (op) {
+                    is GattOp.Subscribe -> {
+                        gatt.setCharacteristicNotification(op.ch, true)
+                        val cccd = op.ch.getDescriptor(UUID_CCCD)
+                        if (cccd != null) writeEnableNotify(gatt, cccd) else false
+                    }
+                    is GattOp.Read -> runCatching { gatt.readCharacteristic(op.ch) }.getOrDefault(false)
+                }
+                if (started) return
             }
-            gatt.setCharacteristicNotification(ch, true)
-            val cccd = ch.getDescriptor(UUID_CCCD)
-            if (cccd != null) {
-                @Suppress("DEPRECATION")
-                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                @Suppress("DEPRECATION")
-                gatt.writeDescriptor(cccd)
-            } else {
-                enableNextNotification(gatt)
-            }
+        }
+
+        @Suppress("DEPRECATION")
+        private fun writeEnableNotify(gatt: BluetoothGatt, cccd: BluetoothGattDescriptor): Boolean {
+            cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            return runCatching { gatt.writeDescriptor(cccd) }.getOrDefault(false)
         }
     }
 
@@ -406,6 +477,11 @@ class BleSensorManager(private val context: Context) {
             UUID_PWR_MEAS -> parseCyclingPower(address, data, now)
             UUID_CSC_MEAS -> parseCsc(address, data, now)
             UUID_VARIA_RADAR_MEAS -> parseVariaRadar(data, now)
+            UUID_BATTERY_LEVEL -> {
+                val pct = data.firstOrNull()?.toInt()?.and(0xFF)
+                // D6: anything outside 0-100 is not a level. D12: only the roles that are read.
+                if (pct != null && pct in 0..100 && SensorRole.fromKey(role) != null) batteryByKey["$role:$address"] = pct
+            }
             else -> if (role == "radar") {
                 lastRadarPacketHex = data.joinToString(" ") { "%02X".format(it) }
                 // Attempt Varia-style 3-byte-per-target fallback if packet matches length 1 + 3*N

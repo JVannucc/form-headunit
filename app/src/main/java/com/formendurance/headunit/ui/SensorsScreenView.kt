@@ -1,5 +1,6 @@
 package com.formendurance.headunit.ui
 
+import com.formendurance.headunit.model.SensorRole
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -44,7 +45,13 @@ data class SensorsViewState(
      * Whether a speed/cadence sensor is connected right now. Null (the default) means the caller
      * does not know, so a cadence reading is taken to mean it is.
      */
-    val cadenceConnected: Boolean? = null
+    val cadenceConnected: Boolean? = null,
+    /** Battery % by role, for sensors that report it. */
+    val batteries: Map<SensorRole, Int> = emptyMap(),
+    /** Auto-lap distance in km; 0 is off. */
+    val autoLapKm: Int = 0,
+    /** "Checked for updates 2 h ago · up to date". */
+    val updateLine: String? = null
 )
 
 /**
@@ -63,7 +70,9 @@ class SensorsScreenView(
     private val onForgetDevice: (SavedBleDevice) -> Unit,
     private val onOpenDjiRemote: () -> Unit,
     private val onToggleWifi: (enable: Boolean) -> Unit,
-    private val onOpenWifiNetworks: () -> Unit
+    private val onOpenWifiNetworks: () -> Unit,
+    /** Moves auto-lap to its next choice (off, 1, 5, 10 km). */
+    private val onCycleAutoLap: () -> Unit
 ) : FrameLayout(context) {
 
     private val scanToggleBtn: Button
@@ -71,7 +80,7 @@ class SensorsScreenView(
 
     private var lastState: SensorsViewState? = null
 
-    private enum class SectionId { POWER, HEART_RATE, CADENCE, RADAR, CAMERA, WIFI, NEARBY }
+    private enum class SectionId { POWER, HEART_RATE, CADENCE, RADAR, CAMERA, RIDE, WIFI, NEARBY }
 
     /** One card (with its eyebrow). [structure] is what it was last built from. */
     private class Section(val host: LinearLayout) {
@@ -184,16 +193,21 @@ class SensorsScreenView(
 
         renderSavedSection(
             SectionId.POWER, "POWER METERS", SensorGlyph.POWER, "power", "No power meter saved", state
-        ) { s -> RoleStatus(s.powerConnected, s.livePowerWatts?.let { "$it W" }) }
+        ) { s -> RoleStatus(s.powerConnected, withBattery(s.livePowerWatts?.let { "$it W" }, s, SensorRole.POWER)) }
 
         renderSavedSection(
             SectionId.HEART_RATE, "HEART RATE", SensorGlyph.HEART, "heartRate", "No heart rate monitor saved", state
-        ) { s -> RoleStatus(s.hrConnected, s.liveHrBpm?.let { "$it bpm" }) }
+        ) { s -> RoleStatus(s.hrConnected, withBattery(s.liveHrBpm?.let { "$it bpm" }, s, SensorRole.HEART_RATE)) }
 
         renderSavedSection(
             SectionId.CADENCE, "SPEED & CADENCE", SensorGlyph.CADENCE, "speedCadence",
             "No speed or cadence sensor saved", state
-        ) { s -> RoleStatus(s.cadenceConnected ?: (s.liveCadenceRpm != null), s.liveCadenceRpm?.let { "$it rpm" }) }
+        ) { s ->
+            RoleStatus(
+                s.cadenceConnected ?: (s.liveCadenceRpm != null),
+                withBattery(s.liveCadenceRpm?.let { "$it rpm" }, s, SensorRole.SPEED_CADENCE)
+            )
+        }
 
         renderSavedSection(
             SectionId.RADAR, "REAR RADAR & LIGHT", SensorGlyph.RADAR, "radar", "No rear radar saved", state
@@ -224,8 +238,83 @@ class SensorsScreenView(
             }
         }
 
+        renderRideSection(state)
         renderWifiSection(state)
         renderNearbySection(state)
+    }
+
+    /** "182 W · 64 %": the reading, then the sensor's battery when it reports one. */
+    private fun withBattery(reading: String?, s: SensorsViewState, role: SensorRole): String? {
+        val pct = s.batteries[role] ?: return reading
+        return listOfNotNull(reading, "$pct %").joinToString(" · ")
+    }
+
+    private fun renderRideSection(state: SensorsViewState) {
+        renderSection(SectionId.RIDE, state.autoLapKm, state) { section ->
+            section.host.addView(buildEyebrow("RIDE"))
+            val card = buildGroupCard()
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(58)
+                setPadding(0, dp(10), 0, dp(10))
+            }
+            val textCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8)
+                }
+            }
+            textCol.addView(
+                TextView(context).apply {
+                    text = "Auto lap"
+                    setTextColor(FormTheme.INK)
+                    textSize = 14.5f
+                    typeface = FormTheme.fontSemiBold
+                    maxLines = 1
+                }
+            )
+            textCol.addView(
+                TextView(context).apply {
+                    // A workout's steps are its laps; auto-lap would cut across them.
+                    text = "Free rides · workouts lap on each step"
+                    setTextColor(FormTheme.MUTED)
+                    textSize = 12f
+                    typeface = FormTheme.fontRegular
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(2), 0, 0)
+                }
+            )
+            row.addView(textCol)
+            val on = state.autoLapKm > 0
+            row.addView(
+                Button(context).apply {
+                    text = if (on) "Every ${state.autoLapKm} km" else "Off"
+                    isAllCaps = false
+                    stateListAnimator = null
+                    textSize = 12f
+                    typeface = FormTheme.fontSemiBold
+                    setTextColor(FormTheme.INK)
+                    background = FormTheme.pressableSurface(
+                        context,
+                        fillColor = FormTheme.BTN_BG,
+                        strokeColor = if (on) FormTheme.ACCENT else FormTheme.LINE,
+                        radiusDp = 999f,
+                        strokeWidthDp = 1f
+                    )
+                    minHeight = dp(36)
+                    minimumHeight = dp(36)
+                    minWidth = dp(96)
+                    minimumWidth = dp(96)
+                    setPadding(dp(14), 0, dp(14), 0)
+                    setOnClickListener { onCycleAutoLap() }
+                }
+            )
+            card.addView(row)
+            section.host.addView(card)
+            section.host.addView(spacer(dp(16)))
+        }
     }
 
     /** Rebuilds [id]'s views only when [structure] differs from last time, then writes live values. */
@@ -332,7 +421,7 @@ class SensorsScreenView(
     }
 
     private fun renderWifiSection(state: SensorsViewState) {
-        val structure = Triple(state.wifiEnabled, state.wifiConnected, state.wifiSsid)
+        val structure = listOf(state.wifiEnabled, state.wifiConnected, state.wifiSsid, state.updateLine)
         renderSection(SectionId.WIFI, structure, state) { section ->
             section.host.addView(buildEyebrow("WI-FI & OTA UPDATES"))
             val card = buildGroupCard()
@@ -445,6 +534,18 @@ class SensorsScreenView(
                 setOnClickListener { onOpenWifiNetworks() }
             }
             btnWrap.addView(netBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)))
+            state.updateLine?.let { line ->
+                btnWrap.addView(
+                    TextView(context).apply {
+                        text = "$line · updates itself while charging"
+                        setTextColor(FormTheme.MUTED)
+                        textSize = 12f
+                        typeface = FormTheme.fontRegular
+                        maxLines = 2
+                        setPadding(0, dp(8), 0, 0)
+                    }
+                )
+            }
             card.addView(btnWrap)
 
             section.host.addView(card)
