@@ -2,7 +2,6 @@ package com.formendurance.headunit.ui
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
@@ -34,10 +33,24 @@ class LiveMetricGraphView(
         }
     }
 
+    /**
+     * How big the graph draws its text and padding. AUTO keeps the old behaviour of guessing from
+     * the laid-out height, for callers that do not say; a view whose size is not its role (the
+     * short hero preview in the Screens editor) sets HERO or COMPACT explicitly.
+     */
+    enum class DrawMode { AUTO, HERO, COMPACT }
+
     private var kind: MetricKind = initialKind
+    private var drawMode: DrawMode = DrawMode.AUTO
     private var samples: FloatArray = FloatArray(0)
     private var labelOverride: String? = null
     private var currentValueText: String = "—"
+
+    /**
+     * True while the sensor behind this graph is delivering a reading. A live sensor that reads
+     * zero (coasting) is still live, so "waiting" is never guessed from the samples being zero.
+     */
+    private var sensorLive: Boolean = false
     private var fillBackground: Boolean = false
     private var compactHeader: Boolean = false
 
@@ -45,7 +58,7 @@ class LiveMetricGraphView(
     private val fillPath = Path()
 
     private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#1A222A")
+        color = FormTheme.CHART_GRID
         style = Paint.Style.STROKE
         strokeWidth = 1f
     }
@@ -59,7 +72,7 @@ class LiveMetricGraphView(
         style = Paint.Style.FILL
     }
     private val dotHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#4075C69B")
+        color = FormTheme.withAlpha(FormTheme.ACCENT, FormTheme.CHART_HALO_ALPHA)
         style = Paint.Style.FILL
     }
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -101,6 +114,12 @@ class LiveMetricGraphView(
         invalidate()
     }
 
+    fun setDrawMode(mode: DrawMode) {
+        if (drawMode == mode) return
+        drawMode = mode
+        invalidate()
+    }
+
     /** Optional: paint `#06090C` ground behind the graph (default false = transparent). */
     fun setFillBackground(fill: Boolean) {
         if (fillBackground == fill) return
@@ -115,17 +134,23 @@ class LiveMetricGraphView(
         invalidate()
     }
 
-    /** Updates the rolling series from IntArray (e.g. powerSparkline, hrSparkline). */
+    /**
+     * Updates the rolling series from IntArray (e.g. powerSparkline, hrSparkline).
+     * [sensorConnected] says whether the sensor is live; when omitted, a non-null
+     * [currentValue] is taken to mean it is.
+     */
     fun update(
         values: IntArray,
         currentValue: Int? = values.lastOrNull(),
         metricKind: MetricKind = kind,
-        customLabel: String? = null
+        customLabel: String? = null,
+        sensorConnected: Boolean? = null
     ) {
         kind = metricKind
         labelOverride = customLabel
         samples = FloatArray(values.size) { values[it].toFloat() }
         currentValueText = currentValue?.toString() ?: "—"
+        sensorLive = sensorConnected ?: (currentValue != null)
         invalidate()
     }
 
@@ -134,12 +159,14 @@ class LiveMetricGraphView(
         values: FloatArray,
         currentValue: Float? = values.lastOrNull(),
         metricKind: MetricKind = kind,
-        customLabel: String? = null
+        customLabel: String? = null,
+        sensorConnected: Boolean? = null
     ) {
         kind = metricKind
         labelOverride = customLabel
-        samples = values
+        samples = values.copyOf()
         currentValueText = currentValue?.toInt()?.toString() ?: "—"
+        sensorLive = sensorConnected ?: (currentValue != null)
         invalidate()
     }
 
@@ -169,26 +196,14 @@ class LiveMetricGraphView(
         lastShaderHeight = bottomY
         lastShaderKind = kind
 
-        val (strokeCol, fillTop, fillBot, haloCol) = when (kind) {
-            MetricKind.POWER -> Quad(
-                FormTheme.ACCENT,
-                Color.parseColor("#3B75C69B"),
-                Color.parseColor("#0475C69B"),
-                Color.parseColor("#4475C69B")
-            )
-            MetricKind.HR -> Quad(
-                FormTheme.INK,
-                Color.parseColor("#2EF2F4F6"),
-                Color.parseColor("#04F2F4F6"),
-                Color.parseColor("#3AF2F4F6")
-            )
-            MetricKind.ELEVATION -> Quad(
-                FormTheme.DOT_ACCENT,
-                Color.parseColor("#348FA8BE"),
-                Color.parseColor("#048FA8BE"),
-                Color.parseColor("#3E8FA8BE")
-            )
+        val strokeCol = when (kind) {
+            MetricKind.POWER -> FormTheme.ACCENT
+            MetricKind.HR -> FormTheme.INK
+            MetricKind.ELEVATION -> FormTheme.DOT_ACCENT
         }
+        val fillTop = FormTheme.withAlpha(strokeCol, FormTheme.CHART_FILL_TOP_ALPHA)
+        val fillBot = FormTheme.withAlpha(strokeCol, FormTheme.CHART_FILL_BOTTOM_ALPHA)
+        val haloCol = FormTheme.withAlpha(strokeCol, FormTheme.CHART_HALO_ALPHA)
         linePaint.color = strokeCol
         dotHaloPaint.color = haloCol
         fillPaint.shader = LinearGradient(
@@ -210,7 +225,11 @@ class LiveMetricGraphView(
         }
 
         val dp = resources.displayMetrics.density
-        val isHero = h >= 120f * dp
+        val isHero = when (drawMode) {
+            DrawMode.HERO -> true
+            DrawMode.COMPACT -> false
+            DrawMode.AUTO -> h >= 120f * dp
+        }
         val padH = (if (isHero) 12f else 6f) * dp
         val padTop = (if (isHero) 8f else 4f) * dp
         val padBot = (if (isHero) 8f else 4f) * dp
@@ -221,9 +240,11 @@ class LiveMetricGraphView(
         waitingPaint.typeface = FormTheme.fontBold
         scalePaint.typeface = FormTheme.fontMedium
 
-        val needsPositive = kind == MetricKind.POWER || kind == MetricKind.HR
-        val hasPositiveSignal = if (needsPositive) samples.any { it > 0f } else samples.size >= 2
-        val effectiveValueText = if (needsPositive && !hasPositiveSignal && currentValueText == "0") "—" else currentValueText
+        // Waiting = nothing to plot yet, or (power / HR) the sensor is silent and never produced
+        // a reading in this window. A connected sensor reading 0 draws a flat line and shows "0".
+        val needsSensor = kind == MetricKind.POWER || kind == MetricKind.HR
+        val waiting = samples.size < 2 || (needsSensor && !sensorLive && samples.none { it > 0f })
+        val effectiveValueText = currentValueText
 
         var chartTop = padTop
         if (!compactHeader) {
@@ -260,7 +281,7 @@ class LiveMetricGraphView(
         canvas.drawLine(chartLeft, midY, chartRight, midY, gridPaint)
         canvas.drawLine(chartLeft, chartBottom, chartRight, chartBottom, gridPaint)
 
-        if (samples.size < 2 || !hasPositiveSignal) {
+        if (waiting) {
             waitingPaint.letterSpacing = 0.12f
             waitingPaint.textSize = (if (isHero) 10.5f else 9f) * dp
             val waitText = when (kind) {
@@ -335,6 +356,4 @@ class LiveMetricGraphView(
             canvas.drawText("${minVal.toInt()}", chartLeft, chartBottom - 3f * dp, scalePaint)
         }
     }
-
-    private data class Quad(val a: Int, val b: Int, val c: Int, val d: Int)
 }

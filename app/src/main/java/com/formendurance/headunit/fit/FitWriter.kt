@@ -186,11 +186,21 @@ object FitWriter {
         writeData(dataOut, EVENT, listOf(start, EVENT_TIMER, EVENT_TYPE_START))
 
         val pauses = ride.pauses.sortedBy { it.startMs }
+        // A pause that is still open when the ride is saved runs to the end of the ride: it gets
+        // its stop but no resume, and the closing stop below is then already written.
+        var endsStopped = false
+        fun writePause(p: com.formendurance.headunit.model.RidePause) {
+            writeData(dataOut, EVENT, listOf(fitTime(p.startMs), EVENT_TIMER, EVENT_TYPE_STOP_ALL))
+            if (p.endMs < ride.endedAtMs) {
+                writeData(dataOut, EVENT, listOf(fitTime(p.endMs), EVENT_TIMER, EVENT_TYPE_START))
+            } else {
+                endsStopped = true
+            }
+        }
         var pIdx = 0
         for (rec in ride.records) {
             while (pIdx < pauses.size && pauses[pIdx].startMs < rec.tMs) {
-                writeData(dataOut, EVENT, listOf(fitTime(pauses[pIdx].startMs), EVENT_TIMER, EVENT_TYPE_STOP_ALL))
-                writeData(dataOut, EVENT, listOf(fitTime(pauses[pIdx].endMs), EVENT_TIMER, EVENT_TYPE_START))
+                writePause(pauses[pIdx])
                 pIdx++
             }
             writeData(dataOut, RECORD, listOf(
@@ -208,11 +218,10 @@ object FitWriter {
             ))
         }
         while (pIdx < pauses.size) {
-            writeData(dataOut, EVENT, listOf(fitTime(pauses[pIdx].startMs), EVENT_TIMER, EVENT_TYPE_STOP_ALL))
-            writeData(dataOut, EVENT, listOf(fitTime(pauses[pIdx].endMs), EVENT_TIMER, EVENT_TYPE_START))
+            writePause(pauses[pIdx])
             pIdx++
         }
-        writeData(dataOut, EVENT, listOf(end, EVENT_TIMER, EVENT_TYPE_STOP_ALL))
+        if (!endsStopped) writeData(dataOut, EVENT, listOf(end, EVENT_TIMER, EVENT_TYPE_STOP_ALL))
 
         writeDefinition(dataOut, LAP)
         ride.laps.forEachIndexed { idx, lap ->

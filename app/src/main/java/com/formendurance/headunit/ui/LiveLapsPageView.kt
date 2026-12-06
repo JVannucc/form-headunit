@@ -1,7 +1,7 @@
 package com.formendurance.headunit.ui
 
 import android.content.Context
-import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -25,7 +25,13 @@ class LiveLapsPageView(context: Context) : FrameLayout(context) {
 
     private var latestItems: List<LiveLapItem> = emptyList()
     private var ftpWatts: Int = 250
-    private var selectedLapNumber: Int? = null
+
+    /** What the page is showing. [setMode] is the only place this changes. */
+    private sealed class Mode {
+        object List : Mode()
+        data class Detail(val lapNumber: Int) : Mode()
+    }
+    private var mode: Mode = Mode.List
 
     private val listContainer: LinearLayout
     private val listTitleCount: TextView
@@ -47,7 +53,7 @@ class LiveLapsPageView(context: Context) : FrameLayout(context) {
     private val prevLapBtn: Button
     private val nextLapBtn: Button
 
-    private data class ListRowHolder(
+    private class ListRowHolder(
         val container: LinearLayout,
         val numView: TextView,
         val timeView: TextView,
@@ -55,7 +61,11 @@ class LiveLapsPageView(context: Context) : FrameLayout(context) {
         val pwrView: TextView,
         val hrView: TextView,
         val subView: TextView
-    )
+    ) {
+        var lapNumber: Int = -1
+        /** Which row surface is applied (current lap or not); null until first bind. */
+        var styledAsCurrent: Boolean? = null
+    }
     private val rowHolders = mutableListOf<ListRowHolder>()
 
     init {
@@ -116,6 +126,7 @@ class LiveLapsPageView(context: Context) : FrameLayout(context) {
 
         listScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
+            FormTheme.noOverscroll(this)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         val scrollInner = LinearLayout(context).apply {
@@ -154,6 +165,7 @@ class LiveLapsPageView(context: Context) : FrameLayout(context) {
             isClickable = true
             isFocusable = true
             setPadding(0, 0, dp(12), 0)
+            background = FormTheme.pressable(context, null, 8f)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener { backToList() }
         }
@@ -181,6 +193,7 @@ class LiveLapsPageView(context: Context) : FrameLayout(context) {
 
         detailScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
+            FormTheme.noOverscroll(this)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         val detailBody = LinearLayout(context).apply {
@@ -282,7 +295,7 @@ class LiveLapsPageView(context: Context) : FrameLayout(context) {
             textSize = 13f
             typeface = FormTheme.fontSemiBold
             setTextColor(FormTheme.INK)
-            background = FormTheme.surfaceDrawable(context, FormTheme.BTN_BG, FormTheme.BTN_BORDER, 10f, 1f)
+            background = FormTheme.pressableSurface(context, FormTheme.BTN_BG, FormTheme.BTN_BORDER, 10f, 1f)
             minHeight = dp(42)
             minimumHeight = dp(42)
             setOnClickListener { stepSelectedLap(-1) }
@@ -294,7 +307,7 @@ class LiveLapsPageView(context: Context) : FrameLayout(context) {
             textSize = 13f
             typeface = FormTheme.fontSemiBold
             setTextColor(FormTheme.INK)
-            background = FormTheme.surfaceDrawable(context, FormTheme.BTN_BG, FormTheme.BTN_BORDER, 10f, 1f)
+            background = FormTheme.pressableSurface(context, FormTheme.BTN_BG, FormTheme.BTN_BORDER, 10f, 1f)
             minHeight = dp(42)
             minimumHeight = dp(42)
             setOnClickListener { stepSelectedLap(+1) }
@@ -311,56 +324,57 @@ class LiveLapsPageView(context: Context) : FrameLayout(context) {
     fun update(items: List<LiveLapItem>, ftpWatts: Int) {
         latestItems = items
         this.ftpWatts = ftpWatts
-
-        val selected = selectedLapNumber?.let { num -> items.firstOrNull { it.number == num } }
-        if (selected != null) {
-            listContainer.visibility = View.GONE
-            detailContainer.visibility = View.VISIBLE
-            bindDetail(selected)
-        } else {
-            selectedLapNumber = null
-            detailContainer.visibility = View.GONE
-            listContainer.visibility = View.VISIBLE
-            bindList(items)
-        }
+        // Re-enter the current mode against the new data: a detail whose lap is gone becomes the list.
+        setMode(mode)
     }
 
-    fun isShowingDetail(): Boolean = selectedLapNumber != null
+    fun isShowingDetail(): Boolean = mode is Mode.Detail
 
     fun backToList(): Boolean {
-        if (selectedLapNumber == null) return false
-        selectedLapNumber = null
-        detailContainer.visibility = View.GONE
-        listContainer.visibility = View.VISIBLE
-        bindList(latestItems)
+        if (mode !is Mode.Detail) return false
+        setMode(Mode.List)
         return true
     }
 
+    /** Forgets the previous ride entirely: back to an empty list, no lap selected. */
     fun resetSelection() {
-        selectedLapNumber = null
+        latestItems = emptyList()
         rowHolders.clear()
         listRowsHost.removeAllViews()
-        detailContainer.visibility = View.GONE
-        listContainer.visibility = View.VISIBLE
+        listScroll.scrollTo(0, 0)
+        setMode(Mode.List)
     }
 
-    private fun openLapDetail(lapNumber: Int) {
-        selectedLapNumber = lapNumber
-        val item = latestItems.firstOrNull { it.number == lapNumber } ?: return
-        listContainer.visibility = View.GONE
-        detailContainer.visibility = View.VISIBLE
-        detailScroll.scrollTo(0, 0)
-        bindDetail(item)
+    /**
+     * The single transition. A detail is only entered for a lap that exists in [latestItems];
+     * anything else lands on the list, so the mode and what is on screen cannot disagree.
+     */
+    private fun setMode(requested: Mode) {
+        val previous = mode
+        val detailItem = (requested as? Mode.Detail)?.let { want ->
+            latestItems.firstOrNull { it.number == want.lapNumber }
+        }
+        val next = if (detailItem != null) requested else Mode.List
+        mode = next
+
+        if (detailItem != null) {
+            listContainer.visibility = View.GONE
+            detailContainer.visibility = View.VISIBLE
+            if (previous != next) detailScroll.scrollTo(0, 0)
+            bindDetail(detailItem)
+        } else {
+            detailContainer.visibility = View.GONE
+            listContainer.visibility = View.VISIBLE
+            bindList(latestItems)
+        }
     }
 
     private fun stepSelectedLap(delta: Int) {
-        val currentNum = selectedLapNumber ?: return
-        val idx = latestItems.indexOfFirst { it.number == currentNum }
+        val current = mode as? Mode.Detail ?: return
+        val idx = latestItems.indexOfFirst { it.number == current.lapNumber }
         if (idx < 0) return
         val nextIdx = (idx + delta).coerceIn(0, latestItems.lastIndex)
-        if (nextIdx != idx) {
-            openLapDetail(latestItems[nextIdx].number)
-        }
+        if (nextIdx != idx) setMode(Mode.Detail(latestItems[nextIdx].number))
     }
 
     private fun bindList(items: List<LiveLapItem>) {
@@ -390,10 +404,14 @@ class LiveLapsPageView(context: Context) : FrameLayout(context) {
         display.forEachIndexed { idx, item ->
             val holder = rowHolders[idx]
             val lap = item.lap
-            holder.container.setBackgroundColor(
-                if (item.isCurrent) FormTheme.BTN_BG else FormTheme.OLED_BLACK
-            )
-            holder.container.setOnClickListener { openLapDetail(item.number) }
+            if (holder.styledAsCurrent != item.isCurrent) {
+                holder.styledAsCurrent = item.isCurrent
+                holder.container.background = FormTheme.pressable(
+                    context,
+                    ColorDrawable(if (item.isCurrent) FormTheme.BTN_BG else FormTheme.OLED_BLACK)
+                )
+            }
+            holder.lapNumber = item.number
 
             holder.numView.text = if (item.isCurrent) "Now" else item.number.toString()
             holder.numView.setTextColor(if (item.isCurrent) FormTheme.ACCENT else FormTheme.INK)
@@ -462,7 +480,9 @@ class LiveLapsPageView(context: Context) : FrameLayout(context) {
             }
         )
 
-        return ListRowHolder(row, numView, timeView, kmView, pwrView, hrView, subView)
+        val holder = ListRowHolder(row, numView, timeView, kmView, pwrView, hrView, subView)
+        row.setOnClickListener { setMode(Mode.Detail(holder.lapNumber)) }
+        return holder
     }
 
     private fun bindDetail(item: LiveLapItem) {
@@ -515,7 +535,8 @@ class LiveLapsPageView(context: Context) : FrameLayout(context) {
         detailStatValues["avgCadence"]?.text = lap.avgCadence?.let { "$it rpm" } ?: "—"
         detailStatValues["maxCadence"]?.text = lap.maxCadence?.let { "$it rpm" } ?: "—"
         detailStatValues["ascent"]?.text = "+${lap.ascentM.roundToInt()} m"
-        detailStatValues["descent"]?.text = "-${lap.descentM.roundToInt()} m"
+        val descent = lap.descentM.roundToInt()
+        detailStatValues["descent"]?.text = if (descent > 0) "-$descent m" else "0 m"
         detailStatValues["work"]?.text = lap.workJoules?.let { "${(it / 1000.0).roundToInt()} kJ" } ?: "—"
         detailStatValues["intensity"]?.text = if (lap.normalizedPower != null && ftpWatts > 0) {
             String.format(Locale.US, "%.2f", lap.normalizedPower.toDouble() / ftpWatts)

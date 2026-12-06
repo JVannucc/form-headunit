@@ -19,13 +19,38 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      # The signing key is a repository secret (base64 of the keystore file). See README "Signing".
+      - name: Restore signing key
+        env:
+          FORM_KEYSTORE_BASE64: ${{ secrets.FORM_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$FORM_KEYSTORE_BASE64" ]; then
+            echo "$FORM_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/form-release.jks"
+            echo "FORM_KEYSTORE_FILE=$RUNNER_TEMP/form-release.jks" >> "$GITHUB_ENV"
+          fi
+
       - name: Build Release APK
+        env:
+          FORM_KEYSTORE_PASSWORD: ${{ secrets.FORM_KEYSTORE_PASSWORD }}
+          FORM_KEY_ALIAS: ${{ secrets.FORM_KEY_ALIAS }}
+          FORM_KEY_PASSWORD: ${{ secrets.FORM_KEY_PASSWORD }}
         run: gradle assembleRelease
+
+      # An unsigned APK cannot be installed by the installers or by an over-the-air update, so
+      # it must never be published as a release. Manual (workflow_dispatch) runs may still
+      # build one to check that the code compiles.
+      - name: Refuse to release an unsigned APK
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          if [ ! -f app/build/outputs/apk/release/app-release.apk ]; then
+            echo "::error::Release build is unsigned. Add the FORM_KEYSTORE_BASE64, FORM_KEYSTORE_PASSWORD, FORM_KEY_ALIAS and FORM_KEY_PASSWORD repository secrets."
+            exit 1
+          fi
 
       - name: Package 1-Click Installer Bundle (Mac + Windows + APK)
         run: |
           mkdir -p dist/Form-Head-Unit-Installer
-          cp app/build/outputs/apk/release/app-release-unsigned.apk dist/form-headunit.apk || cp app/build/outputs/apk/release/app-release.apk dist/form-headunit.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/form-headunit.apk || cp app/build/outputs/apk/release/app-release-unsigned.apk dist/form-headunit.apk
           cp dist/form-headunit.apk dist/Form-Head-Unit-Installer/form-headunit.apk
           cp installer/install-mac.command dist/Form-Head-Unit-Installer/
           cp installer/install-windows.bat dist/Form-Head-Unit-Installer/

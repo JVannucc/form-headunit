@@ -1,10 +1,10 @@
 package com.formendurance.headunit.ui
 
 import android.content.Context
-import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
@@ -37,11 +37,44 @@ class ScreensEditorView(
     private var activeProfileIdx: Int = 0
     private var activePageIdx: Int = 0
     private var midRideMode: Boolean = false
-    private var confirmRemovePageIdx: Int = -1
 
-    // Picking target: -1 = hero, >= 0 = grid slot index, null = closed
-    private var pickingSlot: Int? = null
-    private var pickerCategory: String = FieldCatalog.groups.first()
+    /** Which slot the field picker is choosing for. */
+    private sealed class PickTarget {
+        object Hero : PickTarget()
+        data class Grid(val slot: Int) : PickTarget()
+    }
+
+    private enum class NameMode { CREATE, RENAME }
+
+    /**
+     * The one transient thing the editor can be in the middle of. Exactly one at a time, so a
+     * sheet cannot be open while "Remove" is armed, and two sheets cannot be open together.
+     * [setInteraction] is the only place this changes; the sheets and the Remove label are
+     * drawn from it.
+     */
+    private sealed class Interaction {
+        object Idle : Interaction()
+        /** "Remove" was tapped once on the current page and waits for the confirming tap. */
+        object RemovePageArmed : Interaction()
+        data class PickingField(
+            val target: PickTarget,
+            val category: String,
+            val currentFieldId: String
+        ) : Interaction()
+        data class NamingProfile(val mode: NameMode) : Interaction()
+    }
+    private var interaction: Interaction = Interaction.Idle
+    private val disarmRemovePage = Runnable {
+        if (interaction is Interaction.RemovePageArmed) setInteraction(Interaction.Idle)
+    }
+
+    /**
+     * True from the moment the editor leaves the screen until the next [bind]. Only a bind that
+     * opens the editor may move it to another page; a bind while it is already open (a sync
+     * arriving) must leave the rider where they are.
+     */
+    private var freshOpenPending = true
+    private var lastBoundPageIndex = 0
 
     // Core containers
     private val donePill: Button
@@ -57,13 +90,13 @@ class ScreensEditorView(
     private val fieldPickerOverlay: FrameLayout
     private val pickerCategoryRow: LinearLayout
     private val pickerListContainer: LinearLayout
+    private val pickerScroll: ScrollView
     private val pickerTitleText: TextView
 
     private val profileSheetOverlay: FrameLayout
     private val profileSheetTitle: TextView
     private val profileNameInput: EditText
     private val profileSheetPrimaryBtn: Button
-    private var profileSheetIsRename: Boolean = false
 
     private val sampleWorkoutIntervals = listOf(
         FlatInterval("Warmup", "warmup", 300, 150, 175, "150–175 W"),
@@ -79,6 +112,7 @@ class ScreensEditorView(
 
         val rootScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
+            FormTheme.noOverscroll(this)
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         }
         val body = LinearLayout(context).apply {
@@ -135,6 +169,7 @@ class ScreensEditorView(
         // ── Profile Selector Strip ──
         val profileScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
+            FormTheme.noOverscroll(this)
             clipToPadding = false
         }
         profileStrip = LinearLayout(context).apply {
@@ -153,6 +188,7 @@ class ScreensEditorView(
         }
         val pageTabsScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
+            FormTheme.noOverscroll(this)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         pageTabsRow = LinearLayout(context).apply {
@@ -167,9 +203,10 @@ class ScreensEditorView(
             typeface = FormTheme.fontMedium
             gravity = Gravity.CENTER
             minHeight = dp(36)
-            setPadding(dp(10), 0, dp(4), 0)
+            setPadding(dp(10), 0, dp(10), 0)
             isClickable = true
             isFocusable = true
+            background = FormTheme.pressable(context, null, 10f)
             setOnClickListener { handleRemovePageClick() }
         }
         pageBar.addView(pageTabsScroll)
@@ -225,10 +262,10 @@ class ScreensEditorView(
         // ── Field Picker Bottom Sheet Overlay ──
         fieldPickerOverlay = FrameLayout(context).apply {
             visibility = View.GONE
-            setBackgroundColor(Color.parseColor("#B3000000"))
+            setBackgroundColor(FormTheme.SHEET_SCRIM)
             isClickable = true
             isFocusable = true
-            setOnClickListener { closeFieldPicker() }
+            setOnClickListener { setInteraction(Interaction.Idle) }
         }
         val pickerSheet = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -261,7 +298,7 @@ class ScreensEditorView(
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val closePickerBtn = makePillButton("Close", FormTheme.BTN_BG, FormTheme.INK, FormTheme.LINE, heightDp = 34) {
-            closeFieldPicker()
+            setInteraction(Interaction.Idle)
         }
         pickerHead.addView(pickerTitleText)
         pickerHead.addView(closePickerBtn)
@@ -273,8 +310,9 @@ class ScreensEditorView(
         }
         pickerSheet.addView(pickerCategoryRow)
 
-        val pickerScroll = ScrollView(context).apply {
+        pickerScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
+            FormTheme.noOverscroll(this)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(340))
         }
         pickerListContainer = LinearLayout(context).apply {
@@ -288,10 +326,10 @@ class ScreensEditorView(
         // ── New / Rename Profile Bottom Sheet Overlay ──
         profileSheetOverlay = FrameLayout(context).apply {
             visibility = View.GONE
-            setBackgroundColor(Color.parseColor("#B3000000"))
+            setBackgroundColor(FormTheme.SHEET_SCRIM)
             isClickable = true
             isFocusable = true
-            setOnClickListener { closeProfileSheet() }
+            setOnClickListener { setInteraction(Interaction.Idle) }
         }
         val profileSheet = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -323,7 +361,7 @@ class ScreensEditorView(
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val pCloseBtn = makePillButton("Close", FormTheme.BTN_BG, FormTheme.INK, FormTheme.LINE, heightDp = 34) {
-            closeProfileSheet()
+            setInteraction(Interaction.Idle)
         }
         pHead.addView(profileSheetTitle)
         pHead.addView(pCloseBtn)
@@ -338,6 +376,7 @@ class ScreensEditorView(
             isSingleLine = true
             background = FormTheme.surfaceDrawable(context, FormTheme.GROUND, FormTheme.LINE, 14f, 1f)
             setPadding(dp(14), dp(12), dp(14), dp(12))
+            FormTheme.styleInput(this)
         }
         profileSheet.addView(
             profileNameInput,
@@ -361,6 +400,7 @@ class ScreensEditorView(
         }
         val presetScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
+            FormTheme.noOverscroll(this)
             addView(presetsRow)
         }
         profileSheet.addView(presetScroll)
@@ -379,45 +419,139 @@ class ScreensEditorView(
         renderAll()
     }
 
-    /** Binds the editor to the current synced computer profiles and optional mid-ride state. */
+    /**
+     * Binds the editor to the current synced computer profiles and optional mid-ride state.
+     *
+     * [initialPageIndex] is applied when the editor is being opened (it was off screen), or when
+     * the caller asks for a different page than last time. A bind while the editor is already on
+     * screen keeps the page the rider is on, and does nothing at all if nothing changed, so an
+     * open sheet or a half-typed profile name is not thrown away by a background sync.
+     */
     fun bind(
         profiles: List<SyncedComputerProfile>,
         activeProfileIndex: Int,
         initialPageIndex: Int = 0,
         midRide: Boolean = false
     ) {
-        this.profiles = if (profiles.isNotEmpty()) profiles.toMutableList() else FieldCatalog.defaultProfiles().toMutableList()
-        this.activeProfileIdx = activeProfileIndex.coerceIn(0, this.profiles.lastIndex)
-        val pages = currentProfile().pages
-        this.activePageIdx = initialPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+        val incoming = withUsablePages(if (profiles.isNotEmpty()) profiles else FieldCatalog.defaultProfiles())
+        val incomingActive = activeProfileIndex.coerceIn(0, incoming.lastIndex)
+
+        val opening = freshOpenPending || midRide != midRideMode
+        val pageRequested = initialPageIndex != lastBoundPageIndex
+        val profilesChanged = incoming != this.profiles
+        val activeChanged = incomingActive != activeProfileIdx
+        freshOpenPending = false
+        lastBoundPageIndex = initialPageIndex
+        if (!opening && !pageRequested && !profilesChanged && !activeChanged) return
+
+        this.profiles = incoming.toMutableList()
+        this.activeProfileIdx = incomingActive
         this.midRideMode = midRide
-        this.confirmRemovePageIdx = -1
         donePill.visibility = if (midRide) View.VISIBLE else View.GONE
-        closeFieldPicker()
-        closeProfileSheet()
+
+        val lastPage = (currentProfile().pages.size - 1).coerceAtLeast(0)
+        activePageIdx = if (opening || pageRequested || activeChanged) {
+            initialPageIndex.coerceIn(0, lastPage)
+        } else {
+            activePageIdx.coerceIn(0, lastPage)
+        }
+        // Whatever was half done referred to the old profiles or the old page.
+        setInteraction(Interaction.Idle)
         renderAll()
     }
 
     fun isSheetOpen(): Boolean =
-        fieldPickerOverlay.visibility == View.VISIBLE || profileSheetOverlay.visibility == View.VISIBLE
+        interaction is Interaction.PickingField || interaction is Interaction.NamingProfile
 
     /** Closes any open bottom sheet; returns true if one was dismissed. */
     fun dismissSheets(): Boolean {
-        if (fieldPickerOverlay.visibility == View.VISIBLE) {
-            closeFieldPicker()
-            return true
+        if (!isSheetOpen()) return false
+        setInteraction(Interaction.Idle)
+        return true
+    }
+
+    /** A profile with no pages cannot be shown or edited; give it one default page. */
+    private fun withUsablePages(list: List<SyncedComputerProfile>): List<SyncedComputerProfile> =
+        list.map { if (it.pages.isEmpty()) it.copy(pages = listOf(ComputerPageSpec().normalized())) else it }
+
+    // ── Interaction state ──
+
+    private fun setInteraction(next: Interaction) {
+        val previous = interaction
+        interaction = next
+
+        removeCallbacks(disarmRemovePage)
+        if (next is Interaction.RemovePageArmed) postDelayed(disarmRemovePage, REMOVE_ARM_TIMEOUT_MS)
+        if (previous is Interaction.NamingProfile && next !is Interaction.NamingProfile) hideKeyboard()
+
+        renderRemoveButton()
+
+        if (next is Interaction.PickingField) {
+            pickerTitleText.text = if (next.target is PickTarget.Hero) "Big field on top" else "Choose a field"
+            renderFieldPicker(next)
+            // A newly opened sheet, or another category, starts at the top of its list.
+            if ((previous as? Interaction.PickingField)?.category != next.category) pickerScroll.scrollTo(0, 0)
+            fieldPickerOverlay.visibility = View.VISIBLE
+        } else {
+            fieldPickerOverlay.visibility = View.GONE
         }
-        if (profileSheetOverlay.visibility == View.VISIBLE) {
-            closeProfileSheet()
-            return true
+
+        if (next is Interaction.NamingProfile) {
+            if (previous != next) {
+                val rename = next.mode == NameMode.RENAME
+                profileSheetTitle.text = if (rename) "Rename profile" else "New profile"
+                profileSheetPrimaryBtn.text = if (rename) "Save name" else "Create profile"
+                profileNameInput.setText(if (rename) currentProfile().name else "")
+                profileNameInput.setSelection(profileNameInput.text.length)
+            }
+            profileSheetOverlay.visibility = View.VISIBLE
+        } else {
+            profileSheetOverlay.visibility = View.GONE
         }
-        return false
+    }
+
+    /** A touch anywhere but the armed "Tap again" cancels it; the touch itself still goes through. */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN &&
+            interaction is Interaction.RemovePageArmed &&
+            !isTouchInside(removePageBtn, ev)
+        ) {
+            setInteraction(Interaction.Idle)
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private val touchProbe = IntArray(2)
+
+    private fun isTouchInside(target: View, ev: MotionEvent): Boolean {
+        if (!target.isShown) return false
+        target.getLocationOnScreen(touchProbe)
+        val x = ev.rawX
+        val y = ev.rawY
+        return x >= touchProbe[0] && x < touchProbe[0] + target.width &&
+            y >= touchProbe[1] && y < touchProbe[1] + target.height
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (!isShown) {
+            // Leaving the editor: nothing half done survives, and the next bind is an opening.
+            freshOpenPending = true
+            if (interaction != Interaction.Idle) setInteraction(Interaction.Idle)
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(disarmRemovePage)
+        super.onDetachedFromWindow()
     }
 
     private fun currentProfile(): SyncedComputerProfile {
         if (profiles.isEmpty()) profiles.addAll(FieldCatalog.defaultProfiles())
         activeProfileIdx = activeProfileIdx.coerceIn(0, profiles.lastIndex)
-        return profiles[activeProfileIdx]
+        val profile = profiles[activeProfileIdx]
+        if (profile.pages.isNotEmpty()) return profile
+        return profile.copy(pages = listOf(ComputerPageSpec().normalized())).also { profiles[activeProfileIdx] = it }
     }
 
     private fun currentPage(): ComputerPageSpec {
@@ -426,10 +560,11 @@ class ScreensEditorView(
         return pages[activePageIdx].normalized()
     }
 
+    /** Every edit goes through here: it ends whatever was half done, saves, and redraws. */
     private fun updateCurrentProfile(transform: (SyncedComputerProfile) -> SyncedComputerProfile) {
         val updated = transform(currentProfile())
         profiles[activeProfileIdx] = updated
-        confirmRemovePageIdx = -1
+        setInteraction(Interaction.Idle)
         onProfilesChanged(profiles.toList(), activeProfileIdx)
         renderAll()
     }
@@ -441,6 +576,14 @@ class ScreensEditorView(
             }
             prof.copy(pages = newPages)
         }
+    }
+
+    /**
+     * Changes the grid's shape. Fields that no longer fit move into the page's stored overflow
+     * (see ComputerPageSpec.normalized) and come back in their old slots when the grid grows again.
+     */
+    private fun resizeGrid(columns: Int, rows: Int) {
+        updateCurrentPage { page -> page.copy(columns = columns, rows = rows) }
     }
 
     private fun renderAll() {
@@ -462,11 +605,11 @@ class ScreensEditorView(
                 heightDp = 36
             ) {
                 if (activeProfileIdx == idx) {
-                    openProfileSheet(rename = true)
+                    setInteraction(Interaction.NamingProfile(NameMode.RENAME))
                 } else {
                     activeProfileIdx = idx
                     activePageIdx = 0
-                    confirmRemovePageIdx = -1
+                    setInteraction(Interaction.Idle)
                     onProfilesChanged(profiles.toList(), activeProfileIdx)
                     renderAll()
                 }
@@ -483,7 +626,7 @@ class ScreensEditorView(
             border = FormTheme.LINE,
             heightDp = 36
         ) {
-            openProfileSheet(rename = false)
+            setInteraction(Interaction.NamingProfile(NameMode.CREATE))
         }
         profileStrip.addView(addBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)))
     }
@@ -501,7 +644,7 @@ class ScreensEditorView(
                 heightDp = 34
             ) {
                 activePageIdx = idx
-                confirmRemovePageIdx = -1
+                setInteraction(Interaction.Idle)
                 renderAll()
             }
             val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)).apply {
@@ -526,9 +669,14 @@ class ScreensEditorView(
             pageTabsRow.addView(addPageBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)))
         }
 
-        if (pages.size > 1) {
+        renderRemoveButton()
+    }
+
+    /** Updates "Remove" in place (never rebuilt, so it can be re-labelled while a touch is down). */
+    private fun renderRemoveButton() {
+        if (currentProfile().pages.size > 1) {
             removePageBtn.visibility = View.VISIBLE
-            val armed = confirmRemovePageIdx == activePageIdx
+            val armed = interaction is Interaction.RemovePageArmed
             removePageBtn.text = if (armed) "Tap again" else "Remove"
             removePageBtn.setTextColor(if (armed) FormTheme.DANGER_TEXT else FormTheme.MUTED)
         } else {
@@ -539,9 +687,8 @@ class ScreensEditorView(
     private fun handleRemovePageClick() {
         val pages = currentProfile().pages
         if (pages.size <= 1) return
-        if (confirmRemovePageIdx != activePageIdx) {
-            confirmRemovePageIdx = activePageIdx
-            renderPageTabs()
+        if (interaction !is Interaction.RemovePageArmed) {
+            setInteraction(Interaction.RemovePageArmed)
             return
         }
         val dropIdx = activePageIdx
@@ -558,7 +705,7 @@ class ScreensEditorView(
         if (page.showHero) {
             val heroSpec = FieldCatalog.byId(page.hero)
             val heroSlot = buildWireframeSlot(heroSpec, isHero = true) {
-                openFieldPicker(slot = -1, currentFieldId = page.hero)
+                openFieldPicker(PickTarget.Hero, currentFieldId = page.hero)
             }
             wireframeCard.addView(
                 heroSlot,
@@ -576,7 +723,7 @@ class ScreensEditorView(
                 val fieldId = page.grid.getOrElse(slot) { "speed" }
                 val spec = FieldCatalog.byId(fieldId)
                 val cell = buildWireframeSlot(spec, isHero = false) {
-                    openFieldPicker(slot = slot, currentFieldId = fieldId)
+                    openFieldPicker(PickTarget.Grid(slot), currentFieldId = fieldId)
                 }
                 rowLayout.addView(
                     cell,
@@ -609,6 +756,7 @@ class ScreensEditorView(
             setPadding(dp(14), dp(if (isHero) 12 else 9), dp(14), dp(if (isHero) 12 else 9))
             isClickable = true
             isFocusable = true
+            background = FormTheme.pressable(context, null)
             setOnClickListener { onTap() }
         }
 
@@ -637,6 +785,9 @@ class ScreensEditorView(
                 )
             } else {
                 val graph = LiveMetricGraphView(context, LiveMetricGraphView.MetricKind.fromFieldId(spec.id)).apply {
+                    setDrawMode(
+                        if (isHero) LiveMetricGraphView.DrawMode.HERO else LiveMetricGraphView.DrawMode.COMPACT
+                    )
                     showSamplePreview(LiveMetricGraphView.MetricKind.fromFieldId(spec.id))
                 }
                 container.setPadding(dp(6), dp(6), dp(6), dp(6))
@@ -738,7 +889,7 @@ class ScreensEditorView(
         listOf(1 to "1 Col", 2 to "2 Cols").forEachIndexed { idx, (c, label) ->
             if (idx > 0) colsToggleRow.addView(spacer(dp(6)))
             colsToggleRow.addView(buildSegmentedOption(label, page.columns == c, 58) {
-                if (page.columns != c) updateCurrentPage { it.copy(columns = c) }
+                if (page.columns != c) resizeGrid(columns = c, rows = page.rows)
             })
         }
 
@@ -746,7 +897,7 @@ class ScreensEditorView(
         listOf(2, 3, 4).forEachIndexed { idx, r ->
             if (idx > 0) rowsToggleRow.addView(spacer(dp(6)))
             rowsToggleRow.addView(buildSegmentedOption(r.toString(), page.rows == r, 40) {
-                if (page.rows != r) updateCurrentPage { it.copy(rows = r) }
+                if (page.rows != r) resizeGrid(columns = page.columns, rows = r)
             })
         }
     }
@@ -760,7 +911,7 @@ class ScreensEditorView(
             typeface = if (active) FormTheme.fontSemiBold else FormTheme.fontMedium
             fontFeatureSettings = "tnum"
             setTextColor(if (active) FormTheme.BLACK else FormTheme.MUTED)
-            background = FormTheme.surfaceDrawable(
+            background = FormTheme.pressableSurface(
                 context,
                 fillColor = if (active) FormTheme.CTA_BG else FormTheme.BTN_BG,
                 strokeColor = if (active) null else FormTheme.LINE,
@@ -778,21 +929,15 @@ class ScreensEditorView(
 
     // ── Field Picker Sheet ──
 
-    private fun openFieldPicker(slot: Int, currentFieldId: String) {
-        pickingSlot = slot
-        pickerTitleText.text = if (slot == -1) "Big field on top" else "Choose a field"
+    private fun openFieldPicker(target: PickTarget, currentFieldId: String) {
         val currentSpec = FieldCatalog.byId(currentFieldId)
-        pickerCategory = if (currentSpec.group in FieldCatalog.groups) currentSpec.group else FieldCatalog.groups.first()
-        renderFieldPicker(currentFieldId)
-        fieldPickerOverlay.visibility = View.VISIBLE
+        val category = if (currentSpec.group in FieldCatalog.groups) currentSpec.group else FieldCatalog.groups.first()
+        setInteraction(Interaction.PickingField(target, category, currentFieldId))
     }
 
-    private fun closeFieldPicker() {
-        pickingSlot = null
-        fieldPickerOverlay.visibility = View.GONE
-    }
-
-    private fun renderFieldPicker(currentFieldId: String) {
+    private fun renderFieldPicker(picking: Interaction.PickingField) {
+        val currentFieldId = picking.currentFieldId
+        val pickerCategory = picking.category
         pickerCategoryRow.removeAllViews()
         FieldCatalog.groups.forEachIndexed { idx, grp ->
             val selected = grp == pickerCategory
@@ -804,7 +949,7 @@ class ScreensEditorView(
                 letterSpacing = 0.08f
                 typeface = FormTheme.fontBold
                 setTextColor(if (selected) FormTheme.BLACK else FormTheme.MUTED)
-                background = FormTheme.surfaceDrawable(
+                background = FormTheme.pressableSurface(
                     context,
                     fillColor = if (selected) FormTheme.CTA_BG else FormTheme.BTN_BG,
                     strokeColor = if (selected) null else FormTheme.LINE,
@@ -815,8 +960,8 @@ class ScreensEditorView(
                 minimumHeight = dp(34)
                 setPadding(dp(4), 0, dp(4), 0)
                 setOnClickListener {
-                    pickerCategory = grp
-                    renderFieldPicker(currentFieldId)
+                    val now = interaction as? Interaction.PickingField ?: return@setOnClickListener
+                    if (now.category != grp) setInteraction(now.copy(category = grp))
                 }
             }
             val lp = LinearLayout.LayoutParams(0, dp(34), 1f).apply {
@@ -834,7 +979,7 @@ class ScreensEditorView(
                 gravity = Gravity.CENTER_VERTICAL
                 minimumHeight = dp(52)
                 setPadding(dp(14), dp(10), dp(14), dp(10))
-                background = FormTheme.surfaceDrawable(
+                background = FormTheme.pressableSurface(
                     context,
                     fillColor = if (isCurrent) FormTheme.SUCCESS_BG else FormTheme.BTN_BG,
                     strokeColor = if (isCurrent) FormTheme.SUCCESS_BORDER else FormTheme.LINE,
@@ -916,15 +1061,14 @@ class ScreensEditorView(
     }
 
     private fun assignPickedField(fieldId: String) {
-        val slot = pickingSlot ?: return
-        closeFieldPicker()
-        if (slot == -1) {
-            updateCurrentPage { it.copy(hero = fieldId) }
-        } else {
-            updateCurrentPage { page ->
+        val picking = interaction as? Interaction.PickingField ?: return
+        // updateCurrentPage closes the sheet (every edit returns the editor to Idle).
+        when (val target = picking.target) {
+            is PickTarget.Hero -> updateCurrentPage { it.copy(hero = fieldId) }
+            is PickTarget.Grid -> updateCurrentPage { page ->
                 val newGrid = page.grid.toMutableList()
-                while (newGrid.size <= slot) newGrid.add("speed")
-                newGrid[slot] = fieldId
+                while (newGrid.size <= target.slot) newGrid.add("speed")
+                newGrid[target.slot] = fieldId
                 page.copy(grid = newGrid)
             }
         }
@@ -932,34 +1076,22 @@ class ScreensEditorView(
 
     // ── Profile Create / Rename Sheet ──
 
-    private fun openProfileSheet(rename: Boolean) {
-        profileSheetIsRename = rename
-        profileSheetTitle.text = if (rename) "Rename profile" else "New profile"
-        profileSheetPrimaryBtn.text = if (rename) "Save name" else "Create profile"
-        profileNameInput.setText(if (rename) currentProfile().name else "")
-        profileNameInput.setSelection(profileNameInput.text.length)
-        profileSheetOverlay.visibility = View.VISIBLE
-    }
-
-    private fun closeProfileSheet() {
-        hideKeyboard()
-        profileSheetOverlay.visibility = View.GONE
-    }
-
     private fun submitProfileSheet() {
+        val naming = interaction as? Interaction.NamingProfile ?: return
         val name = profileNameInput.text.toString().trim().take(24)
         if (name.isEmpty()) return
-        closeProfileSheet()
-        if (profileSheetIsRename) {
-            updateCurrentProfile { it.copy(name = name) }
-        } else {
-            val basePages = currentProfile().pages.map { it.copy(grid = it.grid.toList()) }
-            val newId = "p_${System.currentTimeMillis()}"
-            profiles.add(SyncedComputerProfile(id = newId, name = name, pages = basePages))
-            activeProfileIdx = profiles.lastIndex
-            activePageIdx = 0
-            onProfilesChanged(profiles.toList(), activeProfileIdx)
-            renderAll()
+        when (naming.mode) {
+            NameMode.RENAME -> updateCurrentProfile { it.copy(name = name) }
+            NameMode.CREATE -> {
+                val basePages = currentProfile().pages.map { it.copy(grid = it.grid.toList()) }
+                val newId = "p_${System.currentTimeMillis()}"
+                profiles.add(SyncedComputerProfile(id = newId, name = name, pages = basePages))
+                activeProfileIdx = profiles.lastIndex
+                activePageIdx = 0
+                setInteraction(Interaction.Idle)
+                onProfilesChanged(profiles.toList(), activeProfileIdx)
+                renderAll()
+            }
         }
     }
 
@@ -994,7 +1126,7 @@ class ScreensEditorView(
         textSize = 13f
         typeface = FormTheme.fontSemiBold
         setTextColor(fg)
-        background = FormTheme.surfaceDrawable(context, bg, border, 999f, 1f)
+        background = FormTheme.pressableSurface(context, bg, border, 999f, 1f)
         minHeight = dp(heightDp)
         minimumHeight = dp(heightDp)
         minWidth = 0
@@ -1015,4 +1147,9 @@ class ScreensEditorView(
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private companion object {
+        /** How long "Tap again" stays armed before it goes back to "Remove". */
+        const val REMOVE_ARM_TIMEOUT_MS = 4000L
+    }
 }

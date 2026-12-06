@@ -6,6 +6,10 @@ import com.formendurance.headunit.model.SyncedWorkout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
 
 /**
  * A saved BLE sensor synced two-way with form-mobile (DevicesScreen).
@@ -16,14 +20,35 @@ data class SavedBleDevice(
     val name: String,
     val role: String,            // heartRate | power | speedCadence | radar | dji
     val macAddress: String? = null, // Resolved Android BLE MAC (for direct reconnect)
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    /**
+     * True when the roster entry came from the phone, false when the sensor was paired on this
+     * unit. Only phone-synced entries may be dropped by a phone sync. Old stored JSON has no
+     * such key and reads as false, so nothing already on the unit is ever dropped by mistake.
+     */
+    val syncedFromPhone: Boolean = false
 ) {
-    fun toJson(): JSONObject = JSONObject().apply {
+    /** The marker is stored on disk only; the roster sent back to the phone keeps its old shape. */
+    fun toJson(forStorage: Boolean = false): JSONObject = JSONObject().apply {
         put("id", id)
         put("name", name)
         put("role", role)
         if (macAddress != null) put("macAddress", macAddress)
         put("updatedAtMs", updatedAtMs)
+        if (forStorage) put("syncedFromPhone", syncedFromPhone)
+    }
+
+    /**
+     * Same physical sensor? Two MACs decide it on their own. Only when one side has no MAC
+     * (an iOS UUID entry) do role plus id or name decide, so two sensors that share a name
+     * but have different MACs stay separate.
+     */
+    fun sameSensorAs(other: SavedBleDevice): Boolean {
+        if (role != other.role) return false
+        val a = macAddress
+        val b = other.macAddress
+        if (a != null && b != null) return a.equals(b, true)
+        return id.equals(other.id, true) || name.equals(other.name, true)
     }
 
     companion object {
@@ -32,12 +57,17 @@ data class SavedBleDevice(
         fun isMac(value: String?): Boolean = value != null && MAC_REGEX.matches(value)
 
         fun fromJson(o: JSONObject): SavedBleDevice? {
-            val id = o.optString("id").takeIf { it.isNotBlank() } ?: return null
-            val name = o.optString("name").takeIf { it.isNotBlank() } ?: id
-            val role = o.optString("role").takeIf { it.isNotBlank() } ?: return null
-            val mac = o.optString("macAddress").takeIf { isMac(it) } ?: id.takeIf { isMac(it) }
+            // optString turns a JSON null into the text "null", which then name-matched other devices.
+            fun text(key: String): String? = if (o.isNull(key)) null else o.optString(key).takeIf { it.isNotBlank() }
+            val id = text("id") ?: return null
+            val name = text("name") ?: id
+            val role = text("role") ?: return null
+            val mac = text("macAddress").takeIf { isMac(it) } ?: id.takeIf { isMac(it) }
             val updated = o.optLong("updatedAtMs", 0L)
-            return SavedBleDevice(id = id, name = name, role = role, macAddress = mac, updatedAtMs = updated)
+            return SavedBleDevice(
+                id = id, name = name, role = role, macAddress = mac, updatedAtMs = updated,
+                syncedFromPhone = o.optBoolean("syncedFromPhone", false)
+            )
         }
     }
 }
@@ -47,6 +77,12 @@ data class SavedBleDevice(
  * and pending .fit rides awaiting BLE transfer to form-mobile.
  */
 class LocalStore(context: Context) {
+    private companion object {
+        /** The service and the activity each hold a LocalStore over the same files. */
+        val LOCK = Any()
+        const val MAX_HISTORY = 60
+    }
+
     private val dir = context.filesDir
     private val ridesDir = File(dir, "pending_rides").apply { mkdirs() }
     private val detailsDir = File(dir, "activity_details").apply { mkdirs() }
@@ -59,7 +95,7 @@ class LocalStore(context: Context) {
     private val historyFile = File(dir, "ride_history.json")
 
     fun saveProfile(profile: AthleteProfile) {
-        profileFile.writeText(profile.toJson().toString())
+        writeDurably(profileFile, profile.toJson().toString().toByteArray(Charsets.UTF_8))
     }
 
     fun loadProfile(): AthleteProfile {
@@ -70,7 +106,7 @@ class LocalStore(context: Context) {
 
     fun saveWorkouts(workouts: List<SyncedWorkout>) {
         val arr = JSONArray().apply { workouts.forEach { put(it.toJson()) } }
-        workoutsFile.writeText(arr.toString())
+        writeDurably(workoutsFile, arr.toString().toByteArray(Charsets.UTF_8))
     }
 
     fun loadWorkouts(): List<SyncedWorkout> {
@@ -83,7 +119,7 @@ class LocalStore(context: Context) {
 
     fun saveCourses(courses: List<com.formendurance.headunit.model.SyncedCourse>) {
         val arr = JSONArray().apply { courses.forEach { put(it.toJson()) } }
-        coursesFile.writeText(arr.toString())
+        writeDurably(coursesFile, arr.toString().toByteArray(Charsets.UTF_8))
     }
 
     fun loadCourses(): List<com.formendurance.headunit.model.SyncedCourse> {
@@ -96,6 +132,16 @@ class LocalStore(context: Context) {
         }.getOrDefault(emptyList())
     }
 
+    /**
+     * The route chosen for the next ride, by id. An id, not a position in the list: the list
+     * is replaced on every phone sync, and a position would then point at a different route.
+     */
+    var selectedCourseId: String?
+        get() = prefs.getString("selected_course_id", null)
+        set(value) = prefs.edit().apply {
+            if (value == null) remove("selected_course_id") else putString("selected_course_id", value)
+        }.apply()
+
     var hasLocalProfileEdits: Boolean
         get() = prefs.getBoolean("local_profile_edits", false)
         set(value) = prefs.edit().putBoolean("local_profile_edits", value).apply()
@@ -105,7 +151,7 @@ class LocalStore(context: Context) {
         fromLocalEdit: Boolean = false
     ) {
         val arr = JSONArray().apply { profiles.forEach { put(it.toJson()) } }
-        profilesFile.writeText(arr.toString())
+        writeDurably(profilesFile, arr.toString().toByteArray(Charsets.UTF_8))
         if (fromLocalEdit) hasLocalProfileEdits = true
     }
 
@@ -116,7 +162,7 @@ class LocalStore(context: Context) {
      */
     fun mergeComputerProfiles(
         incoming: List<com.formendurance.headunit.model.SyncedComputerProfile>
-    ): List<com.formendurance.headunit.model.SyncedComputerProfile> {
+    ): List<com.formendurance.headunit.model.SyncedComputerProfile> = synchronized(LOCK) {
         val local = loadComputerProfiles()
         if (incoming.isEmpty()) return local
         if (local.isEmpty() || !hasLocalProfileEdits) {
@@ -144,12 +190,12 @@ class LocalStore(context: Context) {
     }
 
     /** Appends a compact summary of a completed ride so you can review past sessions on the head unit. */
-    fun addRideHistoryEntry(entry: JSONObject) {
+    fun addRideHistoryEntry(entry: JSONObject): Unit = synchronized(LOCK) {
         val current = loadRideHistory().toMutableList()
         current.add(0, entry)
-        val trimmed = current.take(30)
+        val trimmed = dedupeRides(current).take(MAX_HISTORY)
         val arr = JSONArray().apply { trimmed.forEach { put(it) } }
-        historyFile.writeText(arr.toString())
+        writeDurably(historyFile, arr.toString().toByteArray(Charsets.UTF_8))
     }
 
     fun loadRideHistory(): List<JSONObject> {
@@ -160,16 +206,16 @@ class LocalStore(context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    fun deleteRideHistory(id: String) {
+    fun deleteRideHistory(id: String): Unit = synchronized(LOCK) {
         val remaining = loadRideHistory().filterNot { it.optString("id") == id }
         val arr = JSONArray().apply { remaining.forEach { put(it) } }
-        historyFile.writeText(arr.toString())
+        writeDurably(historyFile, arr.toString().toByteArray(Charsets.UTF_8))
         deletePendingFit(id)
         deleteActivityDetail(id)
     }
 
     /** Updates an existing ride entry (plus cached detail & pending sidecar metadata) in place. */
-    fun updateRideHistoryEntry(id: String, mutator: (JSONObject) -> Unit) {
+    fun updateRideHistoryEntry(id: String, mutator: (JSONObject) -> Unit): Unit = synchronized(LOCK) {
         val entries = loadRideHistory()
         var updatedEntry: JSONObject? = null
         val next = entries.map { entry ->
@@ -183,7 +229,7 @@ class LocalStore(context: Context) {
             }
         }
         val arr = JSONArray().apply { next.forEach { put(it) } }
-        historyFile.writeText(arr.toString())
+        writeDurably(historyFile, arr.toString().toByteArray(Charsets.UTF_8))
 
         loadActivityDetail(id)?.let { detail ->
             mutator(detail)
@@ -209,7 +255,7 @@ class LocalStore(context: Context) {
     }
 
     /** Backfills missing ascentM values on synced cloud entries in a single disk write. */
-    fun backfillRideHistoryAscents(ascentById: Map<String, Int>) {
+    fun backfillRideHistoryAscents(ascentById: Map<String, Int>): Unit = synchronized(LOCK) {
         if (ascentById.isEmpty()) return
         val entries = loadRideHistory()
         var dirty = false
@@ -223,12 +269,12 @@ class LocalStore(context: Context) {
         }
         if (dirty) {
             val arr = JSONArray().apply { entries.forEach { put(it) } }
-            historyFile.writeText(arr.toString())
+            writeDurably(historyFile, arr.toString().toByteArray(Charsets.UTF_8))
         }
     }
 
     /** Merges synced Form Endurance cloud activities with any locally recorded pending rides. */
-    fun mergeCloudRideHistory(cloudEntries: List<JSONObject>) {
+    fun mergeCloudRideHistory(cloudEntries: List<JSONObject>): Unit = synchronized(LOCK) {
         if (cloudEntries.isEmpty()) return
         val byId = LinkedHashMap<String, JSONObject>()
         // Keep locally recorded entries first (especially pending uploads)
@@ -241,11 +287,63 @@ class LocalStore(context: Context) {
             val id = cloud.optString("id")
             if (id.isNotEmpty()) byId[id] = cloud
         }
-        val sorted = byId.values
-            .sortedByDescending { it.optLong("startedAtMs", 0L) }
-            .take(60)
+        val sorted = dedupeRides(byId.values.sortedByDescending { it.optLong("startedAtMs", 0L) })
+            .take(MAX_HISTORY)
         val arr = JSONArray().apply { sorted.forEach { put(it) } }
-        historyFile.writeText(arr.toString())
+        writeDurably(historyFile, arr.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    /**
+     * The unit's own recording of a ride and the same ride synced back from the phone have
+     * different ids, so they showed up twice. Same ride = start within 2 minutes and distance
+     * within 5% (or both under 200 m). Order of the input is kept.
+     */
+    private fun dedupeRides(entries: List<JSONObject>): List<JSONObject> {
+        val out = ArrayList<JSONObject>()
+        for (e in entries) {
+            val idx = out.indexOfFirst { sameRide(it, e) }
+            if (idx >= 0) out[idx] = combineRides(out[idx], e) else out.add(e)
+        }
+        return out
+    }
+
+    private fun sameRide(a: JSONObject, b: JSONObject): Boolean {
+        val ta = a.optLong("startedAtMs", 0L)
+        val tb = b.optLong("startedAtMs", 0L)
+        if (ta <= 0L || tb <= 0L || kotlin.math.abs(ta - tb) > 2 * 60_000L) return false
+        val da = a.optDouble("distanceKm", 0.0)
+        val db = b.optDouble("distanceKm", 0.0)
+        if (da < 0.2 && db < 0.2) return true
+        return kotlin.math.abs(da - db) <= 0.05 * maxOf(da, db)
+    }
+
+    /**
+     * Keeps one entry of two that are the same ride. A ride still waiting to be sent keeps its
+     * own id, because the pending file and the detail cache are found by that id. Otherwise
+     * the entry with more fields wins. Fields only the other one has (the debrief, notes) are
+     * copied over, never overwritten.
+     */
+    private fun combineRides(a: JSONObject, b: JSONObject): JSONObject {
+        val aPending = File(ridesDir, "${a.optString("id")}.fit").exists()
+        val bPending = File(ridesDir, "${b.optString("id")}.fit").exists()
+        val winner = when {
+            aPending != bPending -> if (aPending) a else b
+            detailScore(b) > detailScore(a) -> b
+            else -> a
+        }
+        val loser = if (winner === a) b else a
+        val merged = JSONObject(winner.toString())
+        for (key in loser.keys()) {
+            if (key == "id") continue
+            if (!merged.has(key) || merged.isNull(key)) merged.put(key, loser.get(key))
+        }
+        return merged
+    }
+
+    private fun detailScore(e: JSONObject): Int {
+        var n = 0
+        for (key in e.keys()) if (!e.isNull(key)) n++
+        return n
     }
 
     // ── Multi-device BLE roster (unlimited power meters, HR straps, radars, DJI cameras) ──
@@ -259,23 +357,21 @@ class LocalStore(context: Context) {
     }
 
     fun saveSavedDevices(devices: List<SavedBleDevice>) {
-        val arr = JSONArray().apply { devices.forEach { put(it.toJson()) } }
-        devicesFile.writeText(arr.toString())
+        val arr = JSONArray().apply { devices.forEach { put(it.toJson(forStorage = true)) } }
+        writeDurably(devicesFile, arr.toString().toByteArray(Charsets.UTF_8))
     }
 
-    fun addOrUpdateDevice(device: SavedBleDevice) {
+    fun addOrUpdateDevice(device: SavedBleDevice): Unit = synchronized(LOCK) {
         val current = loadSavedDevices().toMutableList()
-        val idx = current.indexOfFirst {
-            it.role == device.role && (it.id.equals(device.id, true) ||
-                (device.macAddress != null && it.macAddress.equals(device.macAddress, true)) ||
-                it.name.equals(device.name, true))
-        }
+        val idx = current.indexOfFirst { it.sameSensorAs(device) }
         if (idx >= 0) {
             val existing = current[idx]
             current[idx] = existing.copy(
                 name = device.name,
                 macAddress = device.macAddress ?: existing.macAddress,
-                updatedAtMs = maxOf(existing.updatedAtMs, device.updatedAtMs)
+                updatedAtMs = maxOf(existing.updatedAtMs, device.updatedAtMs),
+                // Pairing it on the unit makes it the unit's own; a phone sync never takes that back.
+                syncedFromPhone = existing.syncedFromPhone && device.syncedFromPhone
             )
         } else {
             current += device
@@ -283,16 +379,46 @@ class LocalStore(context: Context) {
         saveSavedDevices(current)
     }
 
-    /** Merges incoming devices from form-mobile with the head unit's local roster (two-way union). */
-    fun mergeDevices(incoming: List<SavedBleDevice>): List<SavedBleDevice> {
-        for (dev in incoming) addOrUpdateDevice(dev)
-        return loadSavedDevices()
+    /**
+     * Merges the phone's sensor roster into the unit's: sensors the phone lists are added or
+     * updated, and phone-synced sensors the phone no longer lists are dropped. Sensors paired
+     * on the unit itself are never dropped. An empty roster removes nothing, because it is
+     * indistinguishable from a roster that failed to parse.
+     */
+    fun mergeDevices(incoming: List<SavedBleDevice>): List<SavedBleDevice> = synchronized(LOCK) {
+        val current = loadSavedDevices().toMutableList()
+        for (raw in incoming) {
+            val dev = raw.copy(syncedFromPhone = true)
+            val idx = current.indexOfFirst { it.sameSensorAs(dev) }
+            if (idx >= 0) {
+                val existing = current[idx]
+                current[idx] = existing.copy(
+                    name = dev.name,
+                    macAddress = dev.macAddress ?: existing.macAddress,
+                    updatedAtMs = maxOf(existing.updatedAtMs, dev.updatedAtMs)
+                )
+            } else {
+                current += dev
+            }
+        }
+        val dropped = if (incoming.isEmpty()) emptyList() else current.filter { saved ->
+            saved.syncedFromPhone && incoming.none { it.sameSensorAs(saved) }
+        }
+        val kept = current.filterNot { it in dropped }
+        saveSavedDevices(kept)
+        for (gone in dropped) {
+            for (k in listOf("hr", "pwr", "csc", "radar", "dji")) {
+                val paired = getPairedAddress(k) ?: continue
+                if (paired.equals(gone.id, true) || paired.equals(gone.macAddress, true)) setPairedAddress(k, null)
+            }
+        }
+        return kept
     }
 
     fun devicesForRole(role: String): List<SavedBleDevice> =
         loadSavedDevices().filter { it.role == role }
 
-    fun removeDevice(idOrMac: String) {
+    fun removeDevice(idOrMac: String): Unit = synchronized(LOCK) {
         val remaining = loadSavedDevices().filterNot {
             it.id.equals(idOrMac, true) || it.macAddress.equals(idOrMac, true)
         }
@@ -304,13 +430,13 @@ class LocalStore(context: Context) {
 
     fun savePendingFit(rideId: String, fitBytes: ByteArray): File {
         val f = File(ridesDir, "$rideId.fit")
-        f.writeBytes(fitBytes)
+        writeDurably(f, fitBytes)
         return f
     }
 
     fun savePendingRideMeta(rideId: String, meta: JSONObject) {
         val f = File(ridesDir, "${safeFileKey(rideId)}.meta.json")
-        f.writeText(meta.toString())
+        writeDurably(f, meta.toString().toByteArray(Charsets.UTF_8))
     }
 
     fun loadPendingRideMeta(rideId: String): JSONObject? {
@@ -323,14 +449,17 @@ class LocalStore(context: Context) {
         ridesDir.listFiles { f -> f.extension == "fit" }?.sortedBy { it.name } ?: emptyList()
 
     fun deletePendingFit(rideId: String): Boolean {
+        // The id arrives from the phone over BLE, so it is never used to build a path:
+        // only a file that is already listed as a pending ride can be deleted.
+        val fit = listPendingFits().firstOrNull { it.nameWithoutExtension == rideId } ?: return false
         File(ridesDir, "${safeFileKey(rideId)}.meta.json").delete()
-        return File(ridesDir, "$rideId.fit").delete()
+        return fit.delete()
     }
 
     fun saveActivityDetail(id: String, detail: JSONObject) {
         if (id.isBlank()) return
         val f = File(detailsDir, "${safeFileKey(id)}.json")
-        f.writeText(detail.toString())
+        writeDurably(f, detail.toString().toByteArray(Charsets.UTF_8))
     }
 
     fun loadActivityDetail(id: String): JSONObject? {
@@ -343,6 +472,30 @@ class LocalStore(context: Context) {
     fun deleteActivityDetail(id: String) {
         if (id.isBlank()) return
         File(detailsDir, "${safeFileKey(id)}.json").delete()
+    }
+
+    /**
+     * Writes a whole file so that a reader, another thread, or a power cut can only ever see
+     * the old contents or the new contents: temp file, flush to flash, then rename over.
+     * Writing in place left a truncated file if the battery died mid-save, and a half-written
+     * one for whichever thread happened to read at that moment.
+     */
+    private fun writeDurably(target: File, bytes: ByteArray) = synchronized(LOCK) {
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        FileOutputStream(tmp).use { out ->
+            out.write(bytes)
+            out.flush()
+            out.fd.sync()
+        }
+        if (!tmp.renameTo(target)) {
+            tmp.delete()
+            throw IOException("Could not replace ${target.name}")
+        }
+        // Make the rename itself survive a power cut. Best effort: not every filesystem allows it.
+        runCatching {
+            FileChannel.open(target.parentFile!!.toPath(), StandardOpenOption.READ).use { it.force(true) }
+        }
+        Unit
     }
 
     private fun safeFileKey(id: String): String =

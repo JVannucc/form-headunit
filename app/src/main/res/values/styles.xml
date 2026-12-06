@@ -1,11 +1,56 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!--
+        Every colour a stock Android widget can pick up is pinned to the Form Steel palette here,
+        so nothing falls back to AppCompat's teal accent or Material grey: text cursors and
+        selection handles, selected text, ripples, scroll-edge glow, dialogs and menus.
+    -->
     <style name="Theme.FormHeadUnit" parent="Theme.AppCompat.NoActionBar">
-        <item name="android:windowBackground">#000000</item>
-        <item name="android:colorBackground">#000000</item>
-        <item name="android:statusBarColor">#000000</item>
-        <item name="android:navigationBarColor">#000000</item>
+        <item name="android:windowBackground">@drawable/form_window_background</item>
+        <item name="android:colorBackground">@color/form_ground</item>
+        <item name="android:statusBarColor">@color/form_oled_black</item>
+        <item name="android:navigationBarColor">@color/form_oled_black</item>
+        <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowFullscreen">true</item>
         <item name="android:windowAnimationStyle">@null</item>
+
+        <item name="colorPrimary">@color/form_ground</item>
+        <item name="colorPrimaryDark">@color/form_oled_black</item>
+        <item name="colorAccent">@color/form_steel</item>
+        <item name="colorControlNormal">@color/form_muted</item>
+        <item name="colorControlActivated">@color/form_steel</item>
+        <item name="colorControlHighlight">@color/form_press_highlight</item>
+        <item name="colorButtonNormal">@color/form_elevated</item>
+        <item name="android:colorEdgeEffect">@color/form_slate_line</item>
+
+        <item name="android:textColorPrimary">@color/form_ink</item>
+        <item name="android:textColorSecondary">@color/form_muted</item>
+        <item name="android:textColorTertiary">@color/form_dim</item>
+        <item name="android:textColorHint">@color/form_dim</item>
+        <item name="android:textColorHighlight">@color/form_steel_selection</item>
+        <item name="android:textColorLink">@color/form_steel</item>
+        <item name="android:fontFamily">@font/inter</item>
+        <item name="fontFamily">@font/inter</item>
+
+        <item name="alertDialogTheme">@style/ThemeOverlay.FormHeadUnit.Dialog</item>
+        <item name="android:alertDialogTheme">@style/ThemeOverlay.FormHeadUnit.Dialog</item>
+        <item name="android:popupMenuStyle">@style/Widget.FormHeadUnit.PopupMenu</item>
+        <item name="popupMenuStyle">@style/Widget.FormHeadUnit.PopupMenu</item>
+    </style>
+
+    <style name="ThemeOverlay.FormHeadUnit.Dialog" parent="Theme.AppCompat.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/form_dialog_background</item>
+        <item name="android:colorBackground">@color/form_panel</item>
+        <item name="colorAccent">@color/form_steel</item>
+        <item name="colorControlHighlight">@color/form_press_highlight</item>
+        <item name="android:textColorPrimary">@color/form_ink</item>
+        <item name="android:textColorSecondary">@color/form_muted</item>
+        <item name="android:textColorHighlight">@color/form_steel_selection</item>
+        <item name="android:fontFamily">@font/inter</item>
+        <item name="fontFamily">@font/inter</item>
+    </style>
+
+    <style name="Widget.FormHeadUnit.PopupMenu" parent="Widget.AppCompat.PopupMenu">
+        <item name="android:popupBackground">@drawable/form_dialog_background</item>
     </style>
 </resources>

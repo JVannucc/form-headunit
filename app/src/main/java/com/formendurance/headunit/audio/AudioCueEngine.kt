@@ -9,6 +9,7 @@ import android.media.ToneGenerator
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
@@ -19,68 +20,84 @@ import kotlin.math.sin
  */
 class AudioCueEngine(context: Context) {
     private val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-    private var toneGen: ToneGenerator? = runCatching {
-        ToneGenerator(AudioManager.STREAM_ALARM, 85)
-    }.getOrNull()
+    private var toneGen: ToneGenerator? = null
+    private var released = false
+    private val bellPlaying = AtomicBoolean(false)
 
     var muted: Boolean = false
 
+    /**
+     * Plays one tone and contains every failure. The audio system can refuse to make a
+     * generator (out of tracks) or to play on one, and either used to throw into the ride loop or
+     * leave a dead generator that silenced every later cue. A failed generator is released and
+     * dropped, so the next cue makes a fresh one. Nothing is created after release().
+     */
+    @Synchronized
+    private fun tone(type: Int, durationMs: Int) {
+        if (muted || released) return
+        val gen = toneGen ?: runCatching { ToneGenerator(AudioManager.STREAM_ALARM, 85) }.getOrNull()
+            ?: return
+        toneGen = gen
+        val played = runCatching { gen.startTone(type, durationMs) }.getOrDefault(false)
+        if (!played) {
+            runCatching { gen.release() }
+            toneGen = null
+        }
+    }
+
     /** 3-2-1 countdown chirp before an interval change. */
     fun intervalCountdown() {
-        if (!muted) toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP, 90)
+        tone(ToneGenerator.TONE_PROP_BEEP, 90)
         vibrate(25)
     }
 
     /** Crisp high chirp when a new work interval starts. */
     fun intervalStartWork() {
-        if (!muted) toneGen?.startTone(ToneGenerator.TONE_PROP_ACK, 220)
+        tone(ToneGenerator.TONE_PROP_ACK, 220)
         vibrate(70)
     }
 
     /** Soft double-beep for recovery / cooldown step. */
     fun intervalStartRecovery() {
-        if (!muted) toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP2, 160)
+        tone(ToneGenerator.TONE_PROP_BEEP2, 160)
         vibrate(40)
     }
 
     /** Manual or auto-lap confirmation. */
     fun lapMarked() {
-        if (!muted) toneGen?.startTone(ToneGenerator.TONE_PROP_PROMPT, 140)
+        tone(ToneGenerator.TONE_PROP_PROMPT, 140)
         vibrate(50)
     }
 
     /** Rear radar alert: car approaching behind you. */
     fun radarAlert(highThreat: Boolean) {
-        if (!muted) {
-            toneGen?.startTone(
-                if (highThreat) ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD else ToneGenerator.TONE_PROP_BEEP2,
-                if (highThreat) 260 else 140
-            )
-        }
+        tone(
+            if (highThreat) ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD else ToneGenerator.TONE_PROP_BEEP2,
+            if (highThreat) 260 else 140
+        )
         vibrate(if (highThreat) 120 else 45)
     }
 
     /** Road clear chime after radar threat passes. */
     fun radarClear() {
-        if (!muted) toneGen?.startTone(ToneGenerator.TONE_PROP_ACK, 80)
+        tone(ToneGenerator.TONE_PROP_ACK, 80)
     }
 
     /** DJI Action 4 shutter toggle feedback (so you know it triggered without looking down). */
     fun cameraToggle(started: Boolean) {
-        if (!muted) {
-            toneGen?.startTone(
-                if (started) ToneGenerator.TONE_DTMF_D else ToneGenerator.TONE_DTMF_0,
-                110
-            )
-        }
+        tone(if (started) ToneGenerator.TONE_DTMF_D else ToneGenerator.TONE_DTMF_0, 110)
         vibrate(if (started) 60 else 30)
     }
 
     /** Crisp Edge 1050 / Wahoo ACE style synthesized Digital Bike Bell ("ring-ring!"). */
     fun bikeBell() {
-        if (muted) return
+        if (muted || released) return
+        // One bell at a time: each one holds an AudioTrack, and a flurry of rings used to
+        // use them all up.
+        if (!bellPlaying.compareAndSet(false, true)) return
         Thread {
-            runCatching {
+            var track: AudioTrack? = null
+            try {
                 val sampleRate = 22050
                 val durSamples = (sampleRate * 0.55).toInt()
                 val pcm = ShortArray(durSamples)
@@ -95,7 +112,7 @@ class AudioCueEngine(context: Context) {
                         0.10 * sin(2.0 * PI * 7080.0 * t)
                     pcm[i] = (wave * env * 28000.0).toInt().toShort()
                 }
-                val track = AudioTrack.Builder()
+                track = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_ALARM)
@@ -112,10 +129,16 @@ class AudioCueEngine(context: Context) {
                     .setBufferSizeInBytes(pcm.size * 2)
                     .setTransferMode(AudioTrack.MODE_STATIC)
                     .build()
-                track.write(pcm, 0, pcm.size)
-                track.play()
-                Thread.sleep(600)
-                track.release()
+                if (track.state == AudioTrack.STATE_INITIALIZED) {
+                    track.write(pcm, 0, pcm.size)
+                    track.play()
+                    Thread.sleep(600)
+                }
+            } catch (_: Exception) {
+                // No track available, or the thread was interrupted: skip this ring.
+            } finally {
+                runCatching { track?.release() }
+                bellPlaying.set(false)
             }
         }.start()
         vibrate(35)
@@ -123,13 +146,13 @@ class AudioCueEngine(context: Context) {
 
     /** Fueling / hydration gentle double chirp. */
     fun fuelReminder() {
-        if (!muted) toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP2, 160)
+        tone(ToneGenerator.TONE_PROP_BEEP2, 160)
         vibrate(50)
     }
 
     /** Turn-by-turn navigation cue chirp. */
     fun turnAlert() {
-        if (!muted) toneGen?.startTone(ToneGenerator.TONE_PROP_PROMPT, 150)
+        tone(ToneGenerator.TONE_PROP_PROMPT, 150)
         vibrate(45)
     }
 
@@ -145,7 +168,10 @@ class AudioCueEngine(context: Context) {
         }
     }
 
+    /** Frees the tone generator. Call when the owner is destroyed; later cues do nothing. */
+    @Synchronized
     fun release() {
+        released = true
         runCatching { toneGen?.release() }
         toneGen = null
     }

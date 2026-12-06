@@ -33,23 +33,46 @@ class GpsTracker(
             return fresh && loc.accuracy <= 25f
         }
 
+    /** True when a fix (of any accuracy we accept) arrived within the last [maxAgeMs]. */
+    fun hasFreshFix(maxAgeMs: Long): Boolean {
+        val loc = lastLocation ?: return false
+        val ageMs = if (loc.elapsedRealtimeNanos > 0L) {
+            (SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos) / 1_000_000L
+        } else {
+            System.currentTimeMillis() - loc.time
+        }
+        return ageMs in 0..maxAgeMs
+    }
+
+    /** Whether Android has accepted our request for fixes. */
+    var isListening = false
+        private set
+
+    /**
+     * Asks for 1 Hz fixes. Safe to call again and again: it does nothing once listening.
+     *
+     * It no longer checks that the GPS provider is switched on first. That check, made once at
+     * service start, meant a ride begun right after granting the location permission (or with
+     * location toggled on a moment later) had no GPS for its whole length. A request made while
+     * the provider is off simply starts delivering when it comes on.
+     */
     @SuppressLint("MissingPermission")
     fun start() {
-        runCatching {
-            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                lm.requestLocationUpdates(
-                    LocationManager.GPS_PROVIDER,
-                    1_000L, // 1 Hz
-                    0f,
-                    this,
-                    Looper.getMainLooper()
-                )
-            }
-        }
+        if (isListening) return
+        isListening = runCatching {
+            lm.requestLocationUpdates(
+                LocationManager.GPS_PROVIDER,
+                1_000L, // 1 Hz
+                0f,
+                this,
+                Looper.getMainLooper()
+            )
+        }.isSuccess // fails without the permission; the service keeps retrying
     }
 
     fun stop() {
         runCatching { lm.removeUpdates(this) }
+        isListening = false
     }
 
     override fun onLocationChanged(location: Location) {

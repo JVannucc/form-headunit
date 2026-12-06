@@ -9,6 +9,7 @@ import com.formendurance.headunit.model.RideTotals
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.math.pow
@@ -68,7 +69,7 @@ class RideJournal(context: Context) {
                     for (r in recordsCopy) {
                         sb.append(recordToJson(r).toString()).append('\n')
                     }
-                    recordsFile.appendText(sb.toString())
+                    appendDurably(recordsFile, sb.toString())
                 }
                 writeMetaAtomic(
                     startedAtMs = startedAtMs,
@@ -92,7 +93,9 @@ class RideJournal(context: Context) {
     }
 
     fun hasRecoverableRide(): Boolean {
-        if (!metaFile.exists() || !recordsFile.exists()) return false
+        // The samples are the ride. meta.json only adds totals, laps and the workout name, so a
+        // missing or unreadable meta must never be a reason to throw the samples away.
+        if (!recordsFile.exists()) return false
         return runCatching {
             var lines = 0
             recordsFile.forEachLine { line ->
@@ -103,14 +106,8 @@ class RideJournal(context: Context) {
     }
 
     fun loadRecoveredRide(): Pair<String?, FinishedRide>? {
-        if (!metaFile.exists() || !recordsFile.exists()) return null
+        if (!recordsFile.exists()) return null
         return runCatching {
-            val meta = JSONObject(metaFile.readText())
-            val startedAtMs = meta.optLong("startedAtMs", 0L)
-            if (startedAtMs <= 0L) return null
-            val workoutName = if (meta.isNull("workoutName")) null else meta.optString("workoutName").takeIf { it.isNotBlank() }
-            val ftpWatts = meta.optInt("ftpWatts", 250).coerceIn(80, 600)
-
             val records = mutableListOf<RideRecord>()
             recordsFile.forEachLine { raw ->
                 val line = raw.trim()
@@ -119,6 +116,12 @@ class RideJournal(context: Context) {
                 }
             }
             if (records.size < 5) return null
+
+            // Fall back to an empty meta (and the first sample's time) if meta.json did not survive.
+            val meta = runCatching { JSONObject(metaFile.readText()) }.getOrNull() ?: JSONObject()
+            val startedAtMs = meta.optLong("startedAtMs", 0L).takeIf { it > 0L } ?: (records.first().tMs - 1_000L)
+            val workoutName = if (meta.isNull("workoutName")) null else meta.optString("workoutName").takeIf { it.isNotBlank() }
+            val ftpWatts = meta.optInt("ftpWatts", 250).coerceIn(80, 600)
 
             val lastRec = records.last()
             val endedAtMs = lastRec.tMs.coerceAtLeast(startedAtMs + records.size * 1000L)
@@ -271,10 +274,26 @@ class RideJournal(context: Context) {
                 laps.forEach { l -> put(lapToJson(l)) }
             })
         }
-        metaTmpFile.writeText(root.toString())
+        // Force the bytes to flash before the rename. Without it a battery that dies right after
+        // the rename can leave meta.json present but empty, which is exactly the crash this
+        // journal exists to survive.
+        FileOutputStream(metaTmpFile).use { out ->
+            out.write(root.toString().toByteArray(Charsets.UTF_8))
+            out.fd.sync()
+        }
         if (!metaTmpFile.renameTo(metaFile)) {
-            metaFile.writeText(root.toString())
+            FileOutputStream(metaFile).use { out ->
+                out.write(root.toString().toByteArray(Charsets.UTF_8))
+                out.fd.sync()
+            }
             metaTmpFile.delete()
+        }
+    }
+
+    private fun appendDurably(file: File, text: String) {
+        FileOutputStream(file, true).use { out ->
+            out.write(text.toByteArray(Charsets.UTF_8))
+            out.fd.sync()
         }
     }
 

@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Form Head Unit — 1-Click Installer for macOS & Linux
-# Double-click this file (install-mac.command) or run: bash install-mac.command
+# Double-click this file (install-mac.command) or run: bash install-mac.command [path/to.apk]
 # Zero prerequisites: auto-downloads Android platform-tools (adb) if missing!
+#
+# Environment:
+#   ANDROID_SERIAL          which phone to set up, when more than one is plugged in
+#   FORM_ASSUME_YES=1       skip the "is this the right phone?" question (scripted use)
+#   FORM_SCREEN_TIMEOUT_MS  screen-off timeout to set (default 60000)
+#   FORM_HEADUNIT_APK_URL   where to download the APK from if none is beside this script
 # ==============================================================================
 
 set -euo pipefail
@@ -12,6 +18,16 @@ TOOLS_DIR="$SCRIPT_DIR/.tools"
 PKG="com.formendurance.headunit"
 ADMIN="$PKG/.ui.HeadUnitDeviceAdminReceiver"
 RELEASE_APK_URL="${FORM_HEADUNIT_APK_URL:-https://github.com/JVannucc/form-headunit/releases/latest/download/form-headunit.apk}"
+SCREEN_TIMEOUT_MS="${FORM_SCREEN_TIMEOUT_MS:-60000}"
+
+fail() {
+  echo ""
+  echo "  ✗ $1"
+  echo "    Nothing further was changed on the phone."
+  echo ""
+  [[ -t 0 ]] && read -n 1 -s -r -p "Press any key to close..." || true
+  exit 1
+}
 
 clear 2>/dev/null || true
 echo "================================================================"
@@ -59,27 +75,49 @@ if [[ -z "$APK_PATH" ]]; then
     echo "==> Downloading latest Form Head Unit APK..."
     mkdir -p "$TOOLS_DIR"
     APK_PATH="$TOOLS_DIR/form-headunit.apk"
-    curl -fsSL "$RELEASE_APK_URL" -o "$APK_PATH"
+    curl -fsSL "$RELEASE_APK_URL" -o "$APK_PATH" || fail "Could not download the Form Head Unit app."
   fi
 fi
+[[ -f "$APK_PATH" ]] || fail "No app file found at: $APK_PATH"
 
-# 3. Wait for device & authorization
+# 3. Wait for device & authorization. This script switches off the phone's dialler, messages
+#    and Google services, so it must never run against the wrong phone.
 echo "==> Waiting for your Android phone over USB..."
 echo "    (If a popup appears on the phone screen, tap 'Always allow' -> OK)"
+if [[ -z "${ANDROID_SERIAL:-}" ]]; then
+  ATTACHED="$("$ADB_BIN" devices | awk 'NR>1 && $2=="device" {print $1}')"
+  if [[ "$(echo "$ATTACHED" | grep -c . || true)" -gt 1 ]]; then
+    echo ""
+    echo "  More than one Android device is connected:"
+    echo "$ATTACHED" | sed 's/^/    /'
+    fail "Unplug the others, or run again with ANDROID_SERIAL=<one of the above>."
+  fi
+fi
 "$ADB_BIN" wait-for-device
 
+SERIAL="$("$ADB_BIN" get-serialno | tr -d '\r')"
 MODEL="$("$ADB_BIN" shell getprop ro.product.model | tr -d '\r')"
 ANDROID_VER="$("$ADB_BIN" shell getprop ro.build.version.release | tr -d '\r')"
 echo ""
-echo "  ✓ Connected: $MODEL (Android $ANDROID_VER)"
+echo "  ✓ Connected: $MODEL (Android $ANDROID_VER, serial $SERIAL)"
 echo ""
+if [[ "${FORM_ASSUME_YES:-}" != "1" ]]; then
+  echo "  This turns $MODEL into a dedicated bike computer: phone calls, messages,"
+  echo "  the Play Store and Google apps are switched off, and the phone is locked to Form."
+  read -r -p "  Type YES to continue with this phone: " CONFIRM
+  [[ "$CONFIRM" == "YES" ]] || fail "Cancelled."
+fi
 
-# 4. Install APK
-echo "==> [1/6] Installing Form Head Unit..."
-"$ADB_BIN" install -r -g "$APK_PATH" >/dev/null
+# 4. Install APK. Everything after this assumes the app is on the phone, so stop if it is not.
+echo "==> [1/7] Installing Form Head Unit..."
+if ! INSTALL_OUT="$("$ADB_BIN" install -r -g "$APK_PATH" 2>&1)"; then
+  echo "$INSTALL_OUT" | tail -3 | sed 's/^/    /'
+  fail "The app did not install."
+fi
+"$ADB_BIN" shell pm path "$PKG" 2>/dev/null | grep -q "^package:" || fail "The app is not on the phone after installing."
 
 # 5. Grant permissions & whitelist Doze
-echo "==> [2/6] Granting GPS, Barometer, and Bluetooth permissions..."
+echo "==> [2/7] Granting GPS, Barometer, and Bluetooth permissions..."
 for perm in \
   android.permission.ACCESS_FINE_LOCATION \
   android.permission.ACCESS_COARSE_LOCATION \
@@ -91,21 +129,33 @@ for perm in \
 done
 "$ADB_BIN" shell dumpsys deviceidle whitelist +"$PKG" >/dev/null 2>&1 || true
 
-# 6. Battery optimization: Airplane Mode (Cellular + Wi-Fi OFF, Bluetooth + GPS ON) + 0 animations
-echo "==> [3/6] Optimizing radios & battery (Airplane Mode + Bluetooth + GPS)..."
-"$ADB_BIN" shell settings put global airplane_mode_radios cell,wifi,nfc,wimax
-"$ADB_BIN" shell settings put global airplane_mode_on 1
-"$ADB_BIN" shell am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true >/dev/null 2>&1 || true
+# 6. Battery optimization: Airplane Mode (Cellular OFF, Bluetooth + GPS ON) + 0 animations.
+#    Wi-Fi is switched off but left OUT of the airplane-mode radios, so the head unit can still
+#    wake it for a firmware update (Android refuses to enable a radio that airplane mode owns).
+echo "==> [3/7] Optimizing radios & battery (Airplane Mode + Bluetooth + GPS)..."
+"$ADB_BIN" shell settings put global airplane_mode_radios cell,nfc,wimax
+if ! "$ADB_BIN" shell cmd connectivity airplane-mode enable >/dev/null 2>&1; then
+  # Android 10 and older have no such command; the setting takes effect at the next reboot.
+  "$ADB_BIN" shell settings put global airplane_mode_on 1
+fi
 "$ADB_BIN" shell svc wifi disable >/dev/null 2>&1 || true
 "$ADB_BIN" shell svc data disable >/dev/null 2>&1 || true
 "$ADB_BIN" shell settings put secure location_mode 3 >/dev/null 2>&1 || true
 "$ADB_BIN" shell settings put global window_animation_scale 0
 "$ADB_BIN" shell settings put global transition_animation_scale 0
 "$ADB_BIN" shell settings put global animator_duration_scale 0
-"$ADB_BIN" shell settings put system screen_off_timeout 60000
+"$ADB_BIN" shell settings put system screen_off_timeout "$SCREEN_TIMEOUT_MS"
 
-# 7. Strip phone & Google bloatware (100% reversible via restore-mac.command or factory reset)
-echo "==> [4/6] Stripping phone & Google background bloatware..."
+# 7. Form look for everything Android itself draws (power menu, volume panel, Wi-Fi panel):
+#    dark system theme, no always-on clock, no stock lock screen.
+echo "==> [4/7] Styling the system to match Form (dark theme, no lock screen)..."
+"$ADB_BIN" shell cmd uimode night yes >/dev/null 2>&1 || true
+"$ADB_BIN" shell settings put secure doze_always_on 0 >/dev/null 2>&1 || true
+"$ADB_BIN" shell locksettings set-disabled true >/dev/null 2>&1 || true
+
+# 8. Strip phone & Google bloatware (reversible via restore-mac.command or factory reset).
+#    Keep this list identical to the one in restore-mac.command and install-windows.bat.
+echo "==> [5/7] Stripping phone & Google background bloatware..."
 BLOAT_PKGS=(
   com.android.chrome com.google.android.youtube com.google.android.gm
   com.google.android.apps.maps com.google.android.apps.photos com.google.android.apps.docs
@@ -127,24 +177,32 @@ for p in "${BLOAT_PKGS[@]}"; do
 done
 echo "    Disabled $DISABLED_COUNT background bloat packages."
 
-# 8. Lock as Home Launcher + Device Owner Kiosk Mode
-echo "==> [5/6] Setting Form Head Unit as dedicated Bike Computer Launcher..."
+# 9. Lock as Home Launcher + Device Owner Kiosk Mode
+echo "==> [6/7] Setting Form Head Unit as dedicated Bike Computer Launcher..."
 "$ADB_BIN" shell cmd package set-home-activity "$PKG/.ui.HeadUnitActivity" >/dev/null 2>&1 || true
-if "$ADB_BIN" shell dpm set-device-owner "$ADMIN" >/dev/null 2>&1; then
-  echo "    ✓ Device Owner Kiosk Mode ACTIVE (silent OTA updates enabled!)"
-else
-  echo "    ! Kiosk lock skipped (a Google account is still signed in on this phone)."
-  echo "      Form Head Unit still works great — remove all accounts & re-run for full Kiosk lock."
+KIOSK=0
+if "$ADB_BIN" shell dpm set-device-owner "$ADMIN" 2>&1 | grep -qi "success"; then
+  KIOSK=1
+elif "$ADB_BIN" shell dumpsys device_policy 2>/dev/null | grep -q "$PKG/.ui.HeadUnitDeviceAdminReceiver"; then
+  KIOSK=1 # already Device Owner from an earlier run
 fi
 
-# 9. Launch!
-echo "==> [6/6] Booting Form Head Unit..."
+# 10. Launch!
+echo "==> [7/7] Booting Form Head Unit..."
 "$ADB_BIN" shell am start -n "$PKG/.ui.HeadUnitActivity" >/dev/null
 
 echo ""
 echo "================================================================"
-echo "  DONE! Your $MODEL is now a dedicated Form Bike Computer."
+if [[ "$KIOSK" == "1" ]]; then
+  echo "  DONE! Your $MODEL is now a dedicated Form Bike Computer."
+  echo "  Kiosk mode is ACTIVE: firmware updates install by themselves."
+else
+  echo "  INSTALLED, BUT NOT LOCKED: an account is still signed in on this phone."
+  echo "  Form Head Unit runs, but it is not a kiosk and CANNOT update itself:"
+  echo "  every firmware update will need this cable again."
+  echo "  To fix: Settings -> Passwords & accounts -> remove every account, then re-run."
+fi
 echo "  Unplug USB-C and open Form Mobile -> Devices -> Sync Head Unit."
 echo "================================================================"
 echo ""
-read -n 1 -s -r -p "Press any key to close..." || true
+[[ -t 0 ]] && read -n 1 -s -r -p "Press any key to close..." || true

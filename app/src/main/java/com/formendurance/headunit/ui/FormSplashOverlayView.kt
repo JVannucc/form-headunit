@@ -66,6 +66,13 @@ class FormSplashOverlayView(context: Context) : View(context) {
         }
     }
 
+    override fun onDetachedFromWindow() {
+        // Ends the wake animation (and hides the overlay) if the activity goes away mid-play.
+        activeAnim?.cancel()
+        activeAnim = null
+        super.onDetachedFromWindow()
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat()

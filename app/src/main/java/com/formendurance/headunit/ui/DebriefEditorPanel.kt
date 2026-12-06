@@ -1,7 +1,6 @@
 package com.formendurance.headunit.ui
 
 import android.content.Context
-import android.graphics.Color
 import android.text.InputFilter
 import android.text.InputType
 import android.view.Gravity
@@ -32,17 +31,34 @@ class DebriefEditorPanel(context: Context) : LinearLayout(context) {
             "stopped" to "Stopped"
         )
 
+        /**
+         * Label for a saved outcome. No outcome reads "Not recorded"; a key this build does not
+         * know (set from a newer phone app) is shown as written instead of as "Completed".
+         */
         fun outcomeLabel(key: String?): String =
-            OUTCOMES.firstOrNull { it.first == key }?.second ?: "Completed as planned"
+            OUTCOMES.firstOrNull { it.first == key }?.second
+                ?: key?.takeIf { it.isNotBlank() }?.replace('_', ' ')?.replaceFirstChar { it.uppercase() }
+                ?: "Not recorded"
     }
 
     private var effort: Int? = null
     private var outcome: String? = null
-    private var discomfort: Boolean? = null
+    /** The three-way discomfort choice; [saved] is what RideDebrief stores (null = not set). */
+    private enum class Discomfort(val label: String, val saved: Boolean?) {
+        NONE("No discomfort", false),
+        SOME("Discomfort", true),
+        NOT_SET("Not set", null);
+
+        companion object {
+            fun fromSaved(value: Boolean?): Discomfort = values().first { it.saved == value }
+        }
+    }
+
+    private var discomfort: Discomfort = Discomfort.NOT_SET
 
     private val effortBtns = linkedMapOf<Int, TextView>()
     private val outcomeBtns = linkedMapOf<String, TextView>()
-    private val discomfortBtns = linkedMapOf<Int, TextView>() // 0=false, 1=true, 2=null
+    private val discomfortBtns = linkedMapOf<Discomfort, TextView>()
     private val noteInput: EditText
 
     init {
@@ -64,7 +80,6 @@ class DebriefEditorPanel(context: Context) : LinearLayout(context) {
                 if (v > rowStart) row.addView(spacer(dp(6)))
                 val btn = makePill(v.toString(), minH = 42, center = true) {
                     effort = if (effort == v) null else v
-                    if (effort != null && outcome == null) outcome = "completed"
                     refreshSelections()
                 }
                 effortBtns[v] = btn
@@ -101,20 +116,13 @@ class DebriefEditorPanel(context: Context) : LinearLayout(context) {
         addView(subLabel("DISCOMFORT"))
         addView(spacer(dp(6)))
         val discRow = LinearLayout(context).apply { orientation = HORIZONTAL }
-        val discSpecs = listOf(
-            0 to ("No discomfort" to false),
-            1 to ("Discomfort" to true),
-            2 to ("Not set" to null)
-        )
-        discSpecs.forEachIndexed { idx, (slot, spec) ->
+        Discomfort.values().forEachIndexed { idx, choice ->
             if (idx > 0) discRow.addView(spacer(dp(6)))
-            val (label, targetVal) = spec
-            val btn = makePill(label, minH = 40, center = true) {
-                discomfort = targetVal
-                if (targetVal != null && outcome == null) outcome = "completed"
+            val btn = makePill(choice.label, minH = 40, center = true) {
+                discomfort = choice
                 refreshSelections()
             }
-            discomfortBtns[slot] = btn
+            discomfortBtns[choice] = btn
             discRow.addView(btn, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         }
         addView(discRow)
@@ -138,6 +146,7 @@ class DebriefEditorPanel(context: Context) : LinearLayout(context) {
             gravity = Gravity.TOP or Gravity.START
             imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
             filters = arrayOf(InputFilter.LengthFilter(1000))
+            FormTheme.styleInput(this)
         }
         addView(noteInput, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
@@ -147,19 +156,18 @@ class DebriefEditorPanel(context: Context) : LinearLayout(context) {
     fun setDebrief(debrief: RideDebrief?) {
         effort = debrief?.effort
         outcome = debrief?.outcome
-        discomfort = debrief?.discomfort
+        discomfort = Discomfort.fromSaved(debrief?.discomfort)
         noteInput.setText(debrief?.note ?: "")
         refreshSelections()
     }
 
     fun readDebrief(): RideDebrief {
         val rawNote = noteInput.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.take(1000)
-        val hasAny = effort != null || discomfort != null || rawNote != null || outcome != null
-        val effectiveOutcome = outcome ?: if (hasAny) "completed" else null
+        // The outcome is only what the rider picked. It is never filled in for them.
         return RideDebrief(
             effort = effort,
-            outcome = effectiveOutcome,
-            discomfort = discomfort,
+            outcome = outcome,
+            discomfort = discomfort.saved,
             note = rawNote
         )
     }
@@ -171,9 +179,9 @@ class DebriefEditorPanel(context: Context) : LinearLayout(context) {
         for ((key, btn) in outcomeBtns) {
             stylePill(btn, selected = outcome == key)
         }
-        stylePill(discomfortBtns[0]!!, selected = discomfort == false)
-        stylePill(discomfortBtns[1]!!, selected = discomfort == true, warnAccent = true)
-        stylePill(discomfortBtns[2]!!, selected = discomfort == null)
+        for ((choice, btn) in discomfortBtns) {
+            stylePill(btn, selected = discomfort == choice, warnAccent = choice == Discomfort.SOME)
+        }
     }
 
     private fun stylePill(btn: TextView, selected: Boolean, warnAccent: Boolean = false) {
@@ -183,11 +191,11 @@ class DebriefEditorPanel(context: Context) : LinearLayout(context) {
             val fg = if (warnAccent) FormTheme.DANGER_TEXT else FormTheme.BLACK
             btn.setTextColor(fg)
             btn.typeface = FormTheme.fontBold
-            btn.background = FormTheme.surfaceDrawable(context, fill, stroke, 12f, 1f)
+            btn.background = FormTheme.pressableSurface(context, fill, stroke, 12f, 1f)
         } else {
             btn.setTextColor(FormTheme.INK)
             btn.typeface = FormTheme.fontSemiBold
-            btn.background = FormTheme.surfaceDrawable(context, FormTheme.BTN_BG, FormTheme.BTN_BORDER, 12f, 1f)
+            btn.background = FormTheme.pressableSurface(context, FormTheme.BTN_BG, FormTheme.BTN_BORDER, 12f, 1f)
         }
     }
 

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Form mark in ink, for the launch frame. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="56dp"
+    android:height="56dp"
+    android:viewportWidth="100"
+    android:viewportHeight="100">
+    <path android:fillColor="#F2F4F6" android:pathData="M15,14h70v16h-70z" />
+    <path android:fillColor="#F2F4F6" android:pathData="M15,42h52v16h-52z" />
+    <path android:fillColor="#F2F4F6" android:pathData="M15,70h30v16h-30z" />
+</vector>

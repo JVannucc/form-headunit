@@ -125,10 +125,10 @@ data class RideDebrief(
             val effort = if (o.has("effort") && !o.isNull("effort")) {
                 o.optInt("effort", -1).takeIf { it in 1..10 }
             } else null
-            val outcome = o.optString("outcome", "").trim().takeIf { it in VALID_OUTCOMES }
+            val outcome = o.optText("outcome", "").trim().takeIf { it in VALID_OUTCOMES }
             val discomfort = if (o.has("discomfort") && !o.isNull("discomfort")) o.optBoolean("discomfort") else null
             val note = if (o.has("note") && !o.isNull("note")) {
-                o.optString("note", "").trim().takeIf { it.isNotEmpty() }?.take(1000)
+                o.optText("note", "").trim().takeIf { it.isNotEmpty() }?.take(1000)
             } else null
             val d = RideDebrief(effort = effort, outcome = outcome, discomfort = discomfort, note = note)
             return if (d.hasAnyFeedback()) d else null
@@ -161,10 +161,35 @@ data class DjiCameraState(
     val statusText: String? = null
 )
 
+/**
+ * The ride lifecycle as one value. A ride is in exactly one of these at any moment, so
+ * "paused but not recording" and similar combinations cannot be represented.
+ */
+enum class RidePhase {
+    /** No ride in progress. */
+    IDLE,
+    /** Timer running, samples being recorded. */
+    RECORDING,
+    /** Ride in progress but the rider has stopped moving; the timer resumes on its own. */
+    AUTO_PAUSED,
+    /** Rider pressed Pause; only Resume, Finish or Discard leave this phase. */
+    PAUSED
+}
+
+/** Crash / incident alert lifecycle, from nothing through a cancellable countdown to the SOS. */
+sealed class CrashAlert {
+    object None : CrashAlert()
+    /** Impact detected; the rider has [secondsLeft] to cancel. */
+    data class Countdown(val secondsLeft: Int) : CrashAlert()
+    /** Countdown ran out but no phone is linked to carry the SOS; retried every second. */
+    object SosWaitingForPhone : CrashAlert()
+    /** SOS handed to the phone. */
+    object SosSent : CrashAlert()
+}
+
 data class LiveRideSnapshot(
-    val isRecording: Boolean = false,
-    val isPaused: Boolean = false,
-    val autoPaused: Boolean = false,
+    val phase: RidePhase = RidePhase.IDLE,
+    val crash: CrashAlert = CrashAlert.None,
     val movingSec: Int = 0,
     val elapsedSec: Int = 0,
     val distanceM: Double = 0.0,
@@ -194,6 +219,11 @@ data class LiveRideSnapshot(
     val climbAscentM: Double = 0.0,
     val liveVamMph: Int = 0,
     val lapCount: Int = 1,
+    /** The lap being ridden now, and the one before it. Null when not recording / no lap closed yet. */
+    /** Distance from the loaded route in metres; null with no route or no GPS fix. */
+    val offCourseMeters: Double? = null,
+    val currentLap: RideLap? = null,
+    val lastLap: RideLap? = null,
     val gpsLocked: Boolean = false,
     val hrConnected: Boolean = false,
     val powerConnected: Boolean = false,
@@ -204,13 +234,35 @@ data class LiveRideSnapshot(
     val climbPro: ClimbProState? = null,
     val fuelAlertMessage: String? = null,
     val upcomingTurnText: String? = null,
-    val crashDetected: Boolean = false,
-    val crashCountdownSec: Int = 0,
-    val crashSosDispatched: Boolean = false,
     val courseTrack: List<Pair<Double, Double>> = emptyList(),
+    /** The route the rider chose to follow on this ride; null on a ride without one. */
+    val route: RouteProgress? = null,
     val powerSparkline: IntArray = IntArray(0),
     val hrSparkline: IntArray = IntArray(0),
     val elevationSparkline: FloatArray = FloatArray(0),
     val trackPreview: List<Pair<Double, Double>> = emptyList(),
     val batteryPercent: Int = 100
-)
+) {
+    // Read-only views of [phase] and [crash]. They are derived, never stored, so they cannot disagree.
+    val isRecording: Boolean get() = phase != RidePhase.IDLE
+    val isPaused: Boolean get() = phase == RidePhase.PAUSED
+    val autoPaused: Boolean get() = phase == RidePhase.AUTO_PAUSED
+    val crashDetected: Boolean get() = crash !is CrashAlert.None
+}
+
+/** Where the rider is along the route they chose for this ride. */
+data class RouteProgress(
+    val id: String,
+    val name: String,
+    val totalM: Double,
+    /** Distance along the route at the last point the rider was on it. */
+    val doneM: Double,
+    /** False while riding to the start, or off on a detour. */
+    val onCourse: Boolean,
+    /** False until the rider first reaches the route: before that they are on the way to it. */
+    val joined: Boolean
+) {
+    val remainingM: Double get() = (totalM - doneM).coerceAtLeast(0.0)
+    /** Within the last 50 m of the route, on it. */
+    val finished: Boolean get() = onCourse && remainingM <= 50.0
+}

@@ -7,6 +7,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
@@ -32,13 +33,28 @@ data class SensorsViewState(
     val radarTargetCount: Int = 0,
     val wifiEnabled: Boolean = false,
     val wifiConnected: Boolean = false,
-    val wifiSsid: String? = null
+    val wifiSsid: String? = null,
+    /**
+     * BLE addresses of the power, heart-rate and radar sensors connected right now. With it, only
+     * the saved device that is actually connected shows CONNECTED. Null (the default) means the
+     * caller only knows per role, so every saved device of a connected role shows CONNECTED.
+     */
+    val connectedAddresses: Set<String>? = null,
+    /**
+     * Whether a speed/cadence sensor is connected right now. Null (the default) means the caller
+     * does not know, so a cadence reading is taken to mean it is.
+     */
+    val cadenceConnected: Boolean? = null
 )
 
 /**
  * Flagship Sensors, Radar & DJI Action 4 Manager matching form-mobile's DevicesScreen.
  * Grouped Form Steel cards, monochrome vector glyphs (zero emojis), live telemetry pills,
  * Rear Radar status/pairing, DJI remote launcher, and inline BLE scan list.
+ *
+ * Each card is rebuilt only when what it lists changes (a device saved, forgotten, found).
+ * Live values (watts, bpm, signal strength, connected badges) are written into the existing
+ * views, so a tap that is in progress is never cancelled by a telemetry or scan update.
  */
 class SensorsScreenView(
     context: Context,
@@ -51,16 +67,39 @@ class SensorsScreenView(
 ) : FrameLayout(context) {
 
     private val scanToggleBtn: Button
-    private val groupsHost: LinearLayout
+    private var scanButtonShowsScanning: Boolean? = null
 
     private var lastState: SensorsViewState? = null
+
+    private enum class SectionId { POWER, HEART_RATE, CADENCE, RADAR, CAMERA, WIFI, NEARBY }
+
+    /** One card (with its eyebrow). [structure] is what it was last built from. */
+    private class Section(val host: LinearLayout) {
+        var structure: Any? = null
+        /** Write the live parts of a state into the views this section already has. */
+        val liveBinders = mutableListOf<(SensorsViewState) -> Unit>()
+        /** "Forget" controls in this section, by `role:id`. */
+        val forgetButtons = HashMap<String, TextView>()
+    }
+    private val sections = linkedMapOf<SectionId, Section>()
+
+    /** Connection of a whole role (any power meter, any strap) and the reading to show for it. */
+    private class RoleStatus(val connected: Boolean, val detail: String?)
+
+    /**
+     * The saved device (`role:id`) whose "Forget" is waiting for its confirming second tap, or
+     * null. [setArmedForget] is the only place this changes: it disarms on a timeout, on a touch
+     * anywhere else, and when the screen is left.
+     */
     private var armedForgetKey: String? = null
+    private val disarmForget = Runnable { setArmedForget(null) }
 
     init {
         setBackgroundColor(FormTheme.GROUND)
 
         val scroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
+            FormTheme.noOverscroll(this)
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         }
         val body = LinearLayout(context).apply {
@@ -99,13 +138,10 @@ class SensorsScreenView(
             }
         )
         scanToggleBtn = Button(context).apply {
-            text = "Scan"
             isAllCaps = false
             stateListAnimator = null
             textSize = 13f
             typeface = FormTheme.fontSemiBold
-            setTextColor(FormTheme.BLACK)
-            background = FormTheme.surfaceDrawable(context, FormTheme.CTA_BG, null, 999f, 0f)
             minHeight = dp(36)
             minimumHeight = dp(36)
             minWidth = dp(76)
@@ -116,200 +152,158 @@ class SensorsScreenView(
                 onToggleScan(!currentlyScanning)
             }
         }
+        renderScanButton(scanning = false)
         headerRow.addView(titleCol)
         headerRow.addView(scanToggleBtn)
         body.addView(headerRow)
 
-        groupsHost = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
+        for (id in SectionId.values()) {
+            val host = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+            sections[id] = Section(host)
+            body.addView(host)
         }
-        body.addView(groupsHost)
         scroll.addView(body)
         addView(scroll)
     }
 
-    /** Renders the complete sensor roster, radar light mode, DJI status, and nearby scan results. */
+    /**
+     * Renders the complete sensor roster, radar light mode, DJI status, and nearby scan results.
+     * [force] re-applies a state equal to the last one; it never rebuilds a card whose contents
+     * have not changed.
+     */
     fun render(state: SensorsViewState, force: Boolean = false) {
         if (!force && state == lastState) return
         lastState = state
 
-        // Update Scan toggle pill styling
-        if (state.isScanning) {
+        // A device that has gone (forgotten from the phone) cannot stay armed.
+        armedForgetKey?.let { key ->
+            if (state.savedDevices.none { forgetKey(it) == key }) setArmedForget(null)
+        }
+
+        renderScanButton(state.isScanning)
+
+        renderSavedSection(
+            SectionId.POWER, "POWER METERS", SensorGlyph.POWER, "power", "No power meter saved", state
+        ) { s -> RoleStatus(s.powerConnected, s.livePowerWatts?.let { "$it W" }) }
+
+        renderSavedSection(
+            SectionId.HEART_RATE, "HEART RATE", SensorGlyph.HEART, "heartRate", "No heart rate monitor saved", state
+        ) { s -> RoleStatus(s.hrConnected, s.liveHrBpm?.let { "$it bpm" }) }
+
+        renderSavedSection(
+            SectionId.CADENCE, "SPEED & CADENCE", SensorGlyph.CADENCE, "speedCadence",
+            "No speed or cadence sensor saved", state
+        ) { s -> RoleStatus(s.cadenceConnected ?: (s.liveCadenceRpm != null), s.liveCadenceRpm?.let { "$it rpm" }) }
+
+        renderSavedSection(
+            SectionId.RADAR, "REAR RADAR & LIGHT", SensorGlyph.RADAR, "radar", "No rear radar saved", state
+        ) { s ->
+            RoleStatus(
+                s.radarConnected,
+                when {
+                    !s.radarConnected -> null
+                    s.radarTargetCount > 0 -> "${s.radarTargetCount} approaching"
+                    else -> "Clear behind"
+                }
+            )
+        }
+
+        renderSavedSection(
+            SectionId.CAMERA, "ACTION CAMERA", SensorGlyph.CAMERA, "dji", "No DJI Osmo Action 4 saved", state,
+            footer = { section, card -> addDjiRemoteButton(section, card) }
+        ) { s ->
+            val dji = s.djiState
+            if (dji.connected) {
+                val parts = mutableListOf(dji.mode)
+                dji.batteryPercent?.let { parts.add("$it%") }
+                if (dji.recording) parts.add("REC")
+                RoleStatus(true, parts.joinToString(" · "))
+            } else {
+                // Not connected: the camera's status line is information, not live telemetry.
+                RoleStatus(false, dji.statusText)
+            }
+        }
+
+        renderWifiSection(state)
+        renderNearbySection(state)
+    }
+
+    /** Rebuilds [id]'s views only when [structure] differs from last time, then writes live values. */
+    private fun renderSection(
+        id: SectionId,
+        structure: Any,
+        state: SensorsViewState,
+        build: (Section) -> Unit
+    ) {
+        val section = sections.getValue(id)
+        if (section.structure != structure) {
+            section.structure = structure
+            section.liveBinders.clear()
+            section.forgetButtons.clear()
+            section.host.removeAllViews()
+            build(section)
+        }
+        section.liveBinders.forEach { it(state) }
+    }
+
+    private fun renderScanButton(scanning: Boolean) {
+        if (scanButtonShowsScanning == scanning) return
+        scanButtonShowsScanning = scanning
+        if (scanning) {
             scanToggleBtn.text = "Scanning…"
             scanToggleBtn.setTextColor(FormTheme.SUCCESS_TEXT)
-            scanToggleBtn.background = FormTheme.surfaceDrawable(
+            scanToggleBtn.background = FormTheme.pressableSurface(
                 context, FormTheme.SUCCESS_BG, FormTheme.SUCCESS_BORDER, 999f, 1f
             )
         } else {
             scanToggleBtn.text = "Scan"
             scanToggleBtn.setTextColor(FormTheme.BLACK)
-            scanToggleBtn.background = FormTheme.surfaceDrawable(
+            scanToggleBtn.background = FormTheme.pressableSurface(
                 context, FormTheme.CTA_BG, null, 999f, 0f
             )
         }
-
-        groupsHost.removeAllViews()
-
-        // 1. Power Meters
-        addSensorGroupCard(
-            eyebrow = "POWER METERS",
-            glyph = SensorGlyph.POWER,
-            devices = state.savedDevices.filter { it.role == "power" },
-            isRoleConnected = state.powerConnected,
-            liveReading = state.livePowerWatts?.let { "$it W" },
-            emptyText = "No power meter saved"
-        )
-
-        // 2. Heart Rate
-        addSensorGroupCard(
-            eyebrow = "HEART RATE",
-            glyph = SensorGlyph.HEART,
-            devices = state.savedDevices.filter { it.role == "heartRate" },
-            isRoleConnected = state.hrConnected,
-            liveReading = state.liveHrBpm?.let { "$it bpm" },
-            emptyText = "No heart rate monitor saved"
-        )
-
-        // 3. Speed & Cadence
-        val cadenceConnected = state.liveCadenceRpm != null
-        addSensorGroupCard(
-            eyebrow = "SPEED & CADENCE",
-            glyph = SensorGlyph.CADENCE,
-            devices = state.savedDevices.filter { it.role == "speedCadence" },
-            isRoleConnected = cadenceConnected,
-            liveReading = state.liveCadenceRpm?.let { "$it rpm" },
-            emptyText = "No speed or cadence sensor saved"
-        )
-
-        // 4. Rear Radar & Tail Light
-        addRadarGroupCard(state)
-
-        // 5. DJI Osmo Action 4
-        addDjiGroupCard(state)
-
-        // 6. Wi-Fi & OTA Updates
-        addWifiGroupCard(state)
-
-        // 7. Nearby Bluetooth Scan Results
-        addNearbyDevicesCard(state)
     }
 
-    private fun addSensorGroupCard(
+    private fun renderSavedSection(
+        id: SectionId,
         eyebrow: String,
         glyph: SensorGlyph,
-        devices: List<SavedBleDevice>,
-        isRoleConnected: Boolean,
-        liveReading: String?,
-        emptyText: String
+        role: String,
+        emptyText: String,
+        state: SensorsViewState,
+        footer: ((Section, LinearLayout) -> Unit)? = null,
+        status: (SensorsViewState) -> RoleStatus
     ) {
-        groupsHost.addView(buildEyebrow(eyebrow))
-        val card = buildGroupCard()
-
-        if (devices.isEmpty()) {
-            card.addView(buildEmptyRow(glyph, emptyText))
-        } else {
-            devices.forEachIndexed { idx, dev ->
-                if (idx > 0) card.addView(hairline())
-                card.addView(
-                    buildSavedDeviceRow(
-                        device = dev,
-                        glyph = glyph,
-                        connected = isRoleConnected,
-                        liveReading = if (isRoleConnected) liveReading else null
-                    )
-                )
+        val devices = state.savedDevices.filter { it.role == role }
+        val structure = devices.map { Triple(it.id, it.name, it.macAddress) }
+        renderSection(id, structure, state) { section ->
+            section.host.addView(buildEyebrow(eyebrow))
+            val card = buildGroupCard()
+            if (devices.isEmpty()) {
+                card.addView(buildEmptyRow(glyph, emptyText))
+            } else {
+                devices.forEachIndexed { idx, dev ->
+                    if (idx > 0) card.addView(hairline())
+                    card.addView(buildSavedDeviceRow(section, dev, glyph, status))
+                }
             }
+            footer?.invoke(section, card)
+            section.host.addView(card)
+            section.host.addView(spacer(dp(16)))
         }
-        groupsHost.addView(card)
-        groupsHost.addView(spacer(dp(16)))
     }
 
-    private fun addRadarGroupCard(state: SensorsViewState) {
-        groupsHost.addView(buildEyebrow("REAR RADAR & LIGHT"))
-        val card = buildGroupCard()
-
-        val radars = state.savedDevices.filter { it.role == "radar" }
-        val radarSub = when {
-            !state.radarConnected -> null
-            state.radarTargetCount > 0 -> "${state.radarTargetCount} approaching"
-            else -> "Clear behind"
-        }
-
-        if (radars.isEmpty()) {
-            card.addView(buildEmptyRow(SensorGlyph.RADAR, "No rear radar saved"))
-        } else {
-            radars.forEachIndexed { idx, dev ->
-                if (idx > 0) card.addView(hairline())
-                card.addView(
-                    buildSavedDeviceRow(
-                        device = dev,
-                        glyph = SensorGlyph.RADAR,
-                        connected = state.radarConnected,
-                        liveReading = radarSub
-                    )
-                )
-            }
-        }
-
-        groupsHost.addView(card)
-        groupsHost.addView(spacer(dp(16)))
-    }
-
-    private fun addDjiGroupCard(state: SensorsViewState) {
-        groupsHost.addView(buildEyebrow("ACTION CAMERA"))
-        val card = buildGroupCard()
-
-        val djiDevices = state.savedDevices.filter { it.role == "dji" }
-        val dji = state.djiState
-        val liveInfo = if (dji.connected) {
-            val parts = mutableListOf(dji.mode)
-            dji.batteryPercent?.let { parts.add("$it%") }
-            if (dji.recording) parts.add("REC")
-            parts.joinToString(" · ")
-        } else {
-            dji.statusText
-        }
-
-        if (djiDevices.isEmpty()) {
-            card.addView(buildEmptyRow(SensorGlyph.CAMERA, "No DJI Osmo Action 4 saved"))
-        } else {
-            djiDevices.forEachIndexed { idx, dev ->
-                if (idx > 0) card.addView(hairline())
-                card.addView(
-                    buildSavedDeviceRow(
-                        device = dev,
-                        glyph = SensorGlyph.CAMERA,
-                        connected = dji.connected,
-                        liveReading = liveInfo
-                    )
-                )
-            }
-        }
-
+    private fun addDjiRemoteButton(section: Section, card: LinearLayout) {
         card.addView(hairline())
-
         val btnWrap = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(10), 0, dp(10))
         }
         val djiBtn = Button(context).apply {
-            text = if (dji.recording) {
-                "DJI Recording · Open Remote"
-            } else {
-                "Open DJI Remote"
-            }
             isAllCaps = false
             stateListAnimator = null
             textSize = 13.5f
             typeface = FormTheme.fontSemiBold
-            setTextColor(if (dji.recording) FormTheme.DANGER_TEXT else FormTheme.INK)
-            background = FormTheme.surfaceDrawable(
-                context,
-                fillColor = if (dji.recording) FormTheme.DANGER_BG else FormTheme.BTN_BG,
-                strokeColor = if (dji.recording) FormTheme.DANGER_BORDER else FormTheme.LINE,
-                radiusDp = 999f,
-                strokeWidthDp = 1f
-            )
             minHeight = dp(44)
             minimumHeight = dp(44)
             setPadding(dp(16), 0, dp(16), 0)
@@ -317,182 +311,230 @@ class SensorsScreenView(
             ellipsize = TextUtils.TruncateAt.END
             setOnClickListener { onOpenDjiRemote() }
         }
-        btnWrap.addView(djiBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)))
-        card.addView(btnWrap)
-
-        groupsHost.addView(card)
-        groupsHost.addView(spacer(dp(16)))
-    }
-
-    private fun addWifiGroupCard(state: SensorsViewState) {
-        groupsHost.addView(buildEyebrow("WI-FI & OTA UPDATES"))
-        val card = buildGroupCard()
-
-        val row = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(58)
-            setPadding(0, dp(10), 0, dp(10))
-        }
-        row.addView(buildIconTile(SensorGlyph.WIFI, active = state.wifiConnected))
-
-        val textCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(12)
-                marginEnd = dp(8)
-            }
-        }
-        val topLine = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        topLine.addView(
-            TextView(context).apply {
-                text = "Wi-Fi"
-                setTextColor(FormTheme.INK)
-                textSize = 14.5f
-                typeface = FormTheme.fontSemiBold
-                maxLines = 1
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-        )
-        val badgeText = when {
-            state.wifiConnected -> "CONNECTED"
-            state.wifiEnabled -> "ON"
-            else -> "OFF"
-        }
-        topLine.addView(
-            TextView(context).apply {
-                text = badgeText
-                setTextColor(if (state.wifiConnected) FormTheme.SUCCESS_TEXT else FormTheme.MUTED)
-                textSize = 8.5f
-                letterSpacing = 0.09f
-                typeface = FormTheme.fontBold
-                background = FormTheme.surfaceDrawable(
+        var shownRecording: Boolean? = null
+        section.liveBinders += { s ->
+            val recording = s.djiState.recording
+            if (shownRecording != recording) {
+                shownRecording = recording
+                djiBtn.text = if (recording) "DJI Recording · Open Remote" else "Open DJI Remote"
+                djiBtn.setTextColor(if (recording) FormTheme.DANGER_TEXT else FormTheme.INK)
+                djiBtn.background = FormTheme.pressableSurface(
                     context,
-                    fillColor = if (state.wifiConnected) FormTheme.SUCCESS_BG else FormTheme.ELEVATED,
-                    strokeColor = if (state.wifiConnected) FormTheme.SUCCESS_BORDER else FormTheme.LINE,
+                    fillColor = if (recording) FormTheme.DANGER_BG else FormTheme.BTN_BG,
+                    strokeColor = if (recording) FormTheme.DANGER_BORDER else FormTheme.LINE,
                     radiusDp = 999f,
                     strokeWidthDp = 1f
                 )
-                setPadding(dp(7), dp(2), dp(7), dp(2))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { marginStart = dp(6) }
             }
-        )
-        textCol.addView(topLine)
-
-        val subText = when {
-            state.wifiConnected -> "${state.wifiSsid ?: "Connected"} · Fast 3s OTA ready"
-            state.wifiEnabled -> "Connecting to saved Wi-Fi…"
-            else -> "Off for battery · auto-wakes for OTA"
         }
-        textCol.addView(
-            TextView(context).apply {
-                text = subText
-                setTextColor(if (state.wifiConnected) FormTheme.SUCCESS_TEXT else FormTheme.MUTED)
-                textSize = 12f
-                typeface = if (state.wifiConnected) FormTheme.fontMedium else FormTheme.fontRegular
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                setPadding(0, dp(2), 0, 0)
-            }
-        )
-        row.addView(textCol)
-
-        row.addView(
-            Button(context).apply {
-                text = if (state.wifiEnabled) "Turn Off" else "Turn On"
-                isAllCaps = false
-                stateListAnimator = null
-                textSize = 12f
-                typeface = FormTheme.fontSemiBold
-                setTextColor(if (state.wifiEnabled) FormTheme.INK else FormTheme.BLACK)
-                background = FormTheme.surfaceDrawable(
-                    context,
-                    fillColor = if (state.wifiEnabled) FormTheme.BTN_BG else FormTheme.CTA_BG,
-                    strokeColor = if (state.wifiEnabled) FormTheme.LINE else null,
-                    radiusDp = 999f,
-                    strokeWidthDp = if (state.wifiEnabled) 1f else 0f
-                )
-                minHeight = dp(36)
-                minimumHeight = dp(36)
-                minWidth = dp(76)
-                minimumWidth = dp(76)
-                setPadding(dp(14), 0, dp(14), 0)
-                setOnClickListener { onToggleWifi(!state.wifiEnabled) }
-            }
-        )
-        card.addView(row)
-        card.addView(hairline())
-
-        val btnWrap = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(10), 0, dp(10))
-        }
-        val netBtn = Button(context).apply {
-            text = "Choose Wi-Fi Network"
-            isAllCaps = false
-            stateListAnimator = null
-            textSize = 13.5f
-            typeface = FormTheme.fontSemiBold
-            setTextColor(FormTheme.INK)
-            background = FormTheme.surfaceDrawable(
-                context,
-                fillColor = FormTheme.BTN_BG,
-                strokeColor = FormTheme.LINE,
-                radiusDp = 999f,
-                strokeWidthDp = 1f
-            )
-            minHeight = dp(44)
-            minimumHeight = dp(44)
-            setPadding(dp(16), 0, dp(16), 0)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setOnClickListener { onOpenWifiNetworks() }
-        }
-        btnWrap.addView(netBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)))
+        btnWrap.addView(djiBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)))
         card.addView(btnWrap)
-
-        groupsHost.addView(card)
-        groupsHost.addView(spacer(dp(16)))
     }
 
-    private fun addNearbyDevicesCard(state: SensorsViewState) {
-        groupsHost.addView(buildEyebrow("NEARBY BLUETOOTH DEVICES"))
-        val card = buildGroupCard()
+    private fun renderWifiSection(state: SensorsViewState) {
+        val structure = Triple(state.wifiEnabled, state.wifiConnected, state.wifiSsid)
+        renderSection(SectionId.WIFI, structure, state) { section ->
+            section.host.addView(buildEyebrow("WI-FI & OTA UPDATES"))
+            val card = buildGroupCard()
 
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(58)
+                setPadding(0, dp(10), 0, dp(10))
+            }
+            row.addView(buildIconTile(SensorGlyph.WIFI).apply { setActive(state.wifiConnected) }.view)
+
+            val textCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(12)
+                    marginEnd = dp(8)
+                }
+            }
+            val topLine = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            topLine.addView(
+                TextView(context).apply {
+                    text = "Wi-Fi"
+                    setTextColor(FormTheme.INK)
+                    textSize = 14.5f
+                    typeface = FormTheme.fontSemiBold
+                    maxLines = 1
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+            )
+            val badgeText = when {
+                state.wifiConnected -> "CONNECTED"
+                state.wifiEnabled -> "ON"
+                else -> "OFF"
+            }
+            topLine.addView(buildBadge().apply { styleBadge(this, badgeText, positive = state.wifiConnected) })
+            textCol.addView(topLine)
+
+            val subText = when {
+                state.wifiConnected -> "${state.wifiSsid ?: "Connected"} · Fast 3s OTA ready"
+                state.wifiEnabled -> "Connecting to saved Wi-Fi…"
+                else -> "Off for battery · auto-wakes for OTA"
+            }
+            textCol.addView(
+                TextView(context).apply {
+                    text = subText
+                    setTextColor(if (state.wifiConnected) FormTheme.SUCCESS_TEXT else FormTheme.MUTED)
+                    textSize = 12f
+                    typeface = if (state.wifiConnected) FormTheme.fontMedium else FormTheme.fontRegular
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(2), 0, 0)
+                }
+            )
+            row.addView(textCol)
+
+            val wifiOn = state.wifiEnabled
+            row.addView(
+                Button(context).apply {
+                    text = if (wifiOn) "Turn Off" else "Turn On"
+                    isAllCaps = false
+                    stateListAnimator = null
+                    textSize = 12f
+                    typeface = FormTheme.fontSemiBold
+                    setTextColor(if (wifiOn) FormTheme.INK else FormTheme.BLACK)
+                    background = FormTheme.pressableSurface(
+                        context,
+                        fillColor = if (wifiOn) FormTheme.BTN_BG else FormTheme.CTA_BG,
+                        strokeColor = if (wifiOn) FormTheme.LINE else null,
+                        radiusDp = 999f,
+                        strokeWidthDp = if (wifiOn) 1f else 0f
+                    )
+                    minHeight = dp(36)
+                    minimumHeight = dp(36)
+                    minWidth = dp(76)
+                    minimumWidth = dp(76)
+                    setPadding(dp(14), 0, dp(14), 0)
+                    setOnClickListener { onToggleWifi(!wifiOn) }
+                }
+            )
+            card.addView(row)
+            card.addView(hairline())
+
+            val btnWrap = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(10), 0, dp(10))
+            }
+            val netBtn = Button(context).apply {
+                text = "Choose Wi-Fi Network"
+                isAllCaps = false
+                stateListAnimator = null
+                textSize = 13.5f
+                typeface = FormTheme.fontSemiBold
+                setTextColor(FormTheme.INK)
+                background = FormTheme.pressableSurface(
+                    context,
+                    fillColor = FormTheme.BTN_BG,
+                    strokeColor = FormTheme.LINE,
+                    radiusDp = 999f,
+                    strokeWidthDp = 1f
+                )
+                minHeight = dp(44)
+                minimumHeight = dp(44)
+                setPadding(dp(16), 0, dp(16), 0)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setOnClickListener { onOpenWifiNetworks() }
+            }
+            btnWrap.addView(netBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)))
+            card.addView(btnWrap)
+
+            section.host.addView(card)
+            section.host.addView(spacer(dp(16)))
+        }
+    }
+
+    private fun renderNearbySection(state: SensorsViewState) {
         val savedAddrs = state.savedDevices.flatMap { listOfNotNull(it.id, it.macAddress) }
             .map { it.uppercase(Locale.US) }.toSet()
         val nearby = state.scannedDevices.filter { it.address.uppercase(Locale.US) !in savedAddrs }
 
-        if (nearby.isEmpty()) {
-            val hint = if (state.isScanning) {
-                "Looking nearby… wake your sensor by spinning the crank or putting on the strap."
+        // Signal strength is deliberately not part of the structure: it changes on every scan
+        // result and is written into the existing row instead.
+        val structure = Pair(
+            nearby.map { Triple(it.address, it.name, it.kind) },
+            nearby.isEmpty() && state.isScanning
+        )
+        renderSection(SectionId.NEARBY, structure, state) { section ->
+            section.host.addView(buildEyebrow("NEARBY BLUETOOTH DEVICES"))
+            val card = buildGroupCard()
+            if (nearby.isEmpty()) {
+                val hint = if (state.isScanning) {
+                    "Looking nearby… wake your sensor by spinning the crank or putting on the strap."
+                } else {
+                    "Tap Scan above to discover nearby BLE sensors, rear radar, or DJI Action 4."
+                }
+                card.addView(buildEmptyRow(SensorGlyph.BLUETOOTH, hint))
             } else {
-                "Tap Scan above to discover nearby BLE sensors, rear radar, or DJI Action 4."
+                nearby.forEachIndexed { idx, dev ->
+                    if (idx > 0) card.addView(hairline())
+                    card.addView(buildNearbyDeviceRow(section, dev))
+                }
             }
-            card.addView(buildEmptyRow(SensorGlyph.BLUETOOTH, hint))
-        } else {
-            nearby.forEachIndexed { idx, dev ->
-                if (idx > 0) card.addView(hairline())
-                card.addView(buildNearbyDeviceRow(dev))
-            }
+            section.host.addView(card)
         }
-        groupsHost.addView(card)
+    }
+
+    private fun forgetKey(device: SavedBleDevice): String = "${device.role}:${device.id}"
+
+    /** Whether [device] itself is the connected one, when the caller told us which addresses are. */
+    private fun isDeviceConnected(device: SavedBleDevice, state: SensorsViewState): Boolean {
+        val addresses = state.connectedAddresses ?: return true
+        if (device.role != "power" && device.role != "heartRate" && device.role != "radar") return true
+        return addresses.any { addr ->
+            addr.equals(device.id, ignoreCase = true) || addr.equals(device.macAddress, ignoreCase = true)
+        }
     }
 
     private fun buildSavedDeviceRow(
+        section: Section,
         device: SavedBleDevice,
         glyph: SensorGlyph,
-        connected: Boolean,
-        liveReading: String?
+        status: (SensorsViewState) -> RoleStatus
     ): LinearLayout {
-        val key = "${device.role}:${device.id}"
-        val armed = armedForgetKey == key
+        val key = forgetKey(device)
+        val tile = buildIconTile(glyph)
+        val badge = buildBadge()
+        val detailText = TextView(context).apply {
+            textSize = 12f
+            fontFeatureSettings = "tnum"
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(2), 0, 0)
+        }
+
+        var shownConnected: Boolean? = null
+        var shownLive: Boolean? = null
+        section.liveBinders += { s ->
+            val role = status(s)
+            val connected = role.connected && isDeviceConnected(device, s)
+            // A second saved device of a connected role has no reading of its own.
+            val detail = if (role.connected && !connected) null else role.detail
+            val live = connected && detail != null
+
+            if (shownConnected != connected) {
+                shownConnected = connected
+                tile.setActive(connected)
+                styleBadge(badge, if (connected) "CONNECTED" else "SAVED", positive = connected)
+            }
+            setTextIfChanged(
+                detailText,
+                detail ?: if (connected) "Live telemetry active" else "Auto-connects when nearby"
+            )
+            if (shownLive != live) {
+                shownLive = live
+                detailText.setTextColor(if (live) FormTheme.SUCCESS_TEXT else FormTheme.MUTED)
+                detailText.typeface = if (live) FormTheme.fontMedium else FormTheme.fontRegular
+            }
+        }
 
         return LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -501,7 +543,7 @@ class SensorsScreenView(
             setPadding(0, dp(10), 0, dp(10))
 
             // 36dp monochrome icon tile
-            addView(buildIconTile(glyph, connected))
+            addView(tile.view)
 
             val textCol = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -525,70 +567,91 @@ class SensorsScreenView(
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 }
             )
-            topLine.addView(
-                TextView(context).apply {
-                    text = if (connected) "CONNECTED" else "SAVED"
-                    setTextColor(if (connected) FormTheme.SUCCESS_TEXT else FormTheme.MUTED)
-                    textSize = 8.5f
-                    letterSpacing = 0.09f
-                    typeface = FormTheme.fontBold
-                    background = FormTheme.surfaceDrawable(
-                        context,
-                        fillColor = if (connected) FormTheme.SUCCESS_BG else FormTheme.ELEVATED,
-                        strokeColor = if (connected) FormTheme.SUCCESS_BORDER else FormTheme.LINE,
-                        radiusDp = 999f,
-                        strokeWidthDp = 1f
-                    )
-                    setPadding(dp(7), dp(2), dp(7), dp(2))
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { marginStart = dp(6) }
-                }
-            )
+            topLine.addView(badge)
             textCol.addView(topLine)
-
-            textCol.addView(
-                TextView(context).apply {
-                    text = liveReading ?: if (connected) "Live telemetry active" else "Auto-connects when nearby"
-                    setTextColor(if (liveReading != null) FormTheme.SUCCESS_TEXT else FormTheme.MUTED)
-                    textSize = 12f
-                    typeface = if (liveReading != null) FormTheme.fontMedium else FormTheme.fontRegular
-                    fontFeatureSettings = "tnum"
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    setPadding(0, dp(2), 0, 0)
-                }
-            )
+            textCol.addView(detailText)
             addView(textCol)
 
             // 2-tap gloved Forget action (44dp minimum hit height)
-            addView(
-                TextView(context).apply {
-                    text = if (armed) "Sure?" else "Forget"
-                    setTextColor(if (armed) FormTheme.DANGER_TEXT else FormTheme.MUTED)
-                    textSize = 12f
-                    typeface = if (armed) FormTheme.fontSemiBold else FormTheme.fontMedium
-                    gravity = Gravity.CENTER
-                    minHeight = dp(44)
-                    setPadding(dp(8), 0, dp(4), 0)
-                    isClickable = true
-                    isFocusable = true
-                    setOnClickListener {
-                        if (armedForgetKey == key) {
-                            armedForgetKey = null
-                            onForgetDevice(device)
-                        } else {
-                            armedForgetKey = key
-                            lastState?.let { render(it, force = true) }
-                        }
+            val forget = TextView(context).apply {
+                textSize = 12f
+                gravity = Gravity.CENTER
+                minHeight = dp(44)
+                minWidth = dp(56)
+                setPadding(dp(8), 0, dp(8), 0)
+                isClickable = true
+                isFocusable = true
+                background = FormTheme.pressable(context, null, 10f)
+                setOnClickListener {
+                    if (armedForgetKey == key) {
+                        setArmedForget(null)
+                        onForgetDevice(device)
+                    } else {
+                        setArmedForget(key)
                     }
                 }
-            )
+            }
+            section.forgetButtons[key] = forget
+            styleForgetButton(forget, armed = armedForgetKey == key)
+            addView(forget)
         }
     }
 
-    private fun buildNearbyDeviceRow(dev: ScannedBleDevice): LinearLayout {
+    // ── Two-tap "Forget" arming ──
+
+    private fun setArmedForget(key: String?) {
+        removeCallbacks(disarmForget)
+        val previous = armedForgetKey
+        armedForgetKey = key
+        if (previous != key) {
+            previous?.let { old -> findForgetButton(old)?.let { styleForgetButton(it, armed = false) } }
+            key?.let { now -> findForgetButton(now)?.let { styleForgetButton(it, armed = true) } }
+        }
+        if (key != null) postDelayed(disarmForget, FORGET_ARM_TIMEOUT_MS)
+    }
+
+    private fun findForgetButton(key: String): TextView? {
+        for (section in sections.values) section.forgetButtons[key]?.let { return it }
+        return null
+    }
+
+    private fun styleForgetButton(button: TextView, armed: Boolean) {
+        button.text = if (armed) "Sure?" else "Forget"
+        button.setTextColor(if (armed) FormTheme.DANGER_TEXT else FormTheme.MUTED)
+        button.typeface = if (armed) FormTheme.fontSemiBold else FormTheme.fontMedium
+    }
+
+    /** A touch anywhere but the armed "Sure?" cancels it; the touch itself still goes through. */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            val key = armedForgetKey
+            if (key != null && !isTouchInside(findForgetButton(key), ev)) setArmedForget(null)
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private val touchProbe = IntArray(2)
+
+    private fun isTouchInside(target: View?, ev: MotionEvent): Boolean {
+        if (target == null || !target.isShown) return false
+        target.getLocationOnScreen(touchProbe)
+        val x = ev.rawX
+        val y = ev.rawY
+        return x >= touchProbe[0] && x < touchProbe[0] + target.width &&
+            y >= touchProbe[1] && y < touchProbe[1] + target.height
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (!isShown) setArmedForget(null)
+    }
+
+    override fun onDetachedFromWindow() {
+        setArmedForget(null)
+        super.onDetachedFromWindow()
+    }
+
+    private fun buildNearbyDeviceRow(section: Section, dev: ScannedBleDevice): LinearLayout {
         val glyph = when (dev.kind) {
             "PWR" -> SensorGlyph.POWER
             "HR" -> SensorGlyph.HEART
@@ -597,13 +660,24 @@ class SensorsScreenView(
             "DJI" -> SensorGlyph.CAMERA
             else -> SensorGlyph.BLUETOOTH
         }
+        val signalText = TextView(context).apply {
+            setTextColor(FormTheme.MUTED)
+            textSize = 12f
+            typeface = FormTheme.fontRegular
+            fontFeatureSettings = "tnum"
+            maxLines = 1
+        }
+        section.liveBinders += { s ->
+            val rssi = s.scannedDevices.firstOrNull { it.address == dev.address }?.rssi ?: dev.rssi
+            setTextIfChanged(signalText, "${dev.kind} · $rssi dBm")
+        }
         return LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(56)
             setPadding(0, dp(10), 0, dp(10))
 
-            addView(buildIconTile(glyph, active = false, accentIcon = true))
+            addView(buildIconTile(glyph, accentIcon = true).view)
 
             val col = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -622,16 +696,7 @@ class SensorsScreenView(
                     ellipsize = TextUtils.TruncateAt.END
                 }
             )
-            col.addView(
-                TextView(context).apply {
-                    text = "${dev.kind} · ${dev.rssi} dBm"
-                    setTextColor(FormTheme.MUTED)
-                    textSize = 12f
-                    typeface = FormTheme.fontRegular
-                    fontFeatureSettings = "tnum"
-                    maxLines = 1
-                }
-            )
+            col.addView(signalText)
             addView(col)
 
             addView(
@@ -642,7 +707,7 @@ class SensorsScreenView(
                     textSize = 12f
                     typeface = FormTheme.fontSemiBold
                     setTextColor(FormTheme.BLACK)
-                    background = FormTheme.surfaceDrawable(context, FormTheme.CTA_BG, null, 999f, 0f)
+                    background = FormTheme.pressableSurface(context, FormTheme.CTA_BG, null, 999f, 0f)
                     minHeight = dp(32)
                     minimumHeight = dp(32)
                     minWidth = dp(58)
@@ -659,7 +724,7 @@ class SensorsScreenView(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(12), 0, dp(12))
-            addView(buildIconTile(glyph, active = false))
+            addView(buildIconTile(glyph).view)
             addView(
                 TextView(context).apply {
                     text = message
@@ -674,26 +739,64 @@ class SensorsScreenView(
         }
     }
 
-    private fun buildIconTile(glyph: SensorGlyph, active: Boolean, accentIcon: Boolean = false): FrameLayout {
-        val iconColor = when {
-            active || accentIcon -> FormTheme.ACCENT
-            else -> FormTheme.MUTED
-        }
-        return FrameLayout(context).apply {
-            background = FormTheme.surfaceDrawable(
-                context,
-                fillColor = if (active) FormTheme.SUCCESS_BG else FormTheme.ELEVATED,
-                strokeColor = if (active) FormTheme.SUCCESS_BORDER else FormTheme.LINE,
+    /** 36dp icon tile whose "active" look can be switched without rebuilding the row. */
+    private class IconTile(
+        val view: FrameLayout,
+        private val glyphView: SensorGlyphView,
+        private val accentIcon: Boolean
+    ) {
+        private var active: Boolean? = null
+
+        fun setActive(next: Boolean) {
+            if (active == next) return
+            active = next
+            view.background = FormTheme.surfaceDrawable(
+                view.context,
+                fillColor = if (next) FormTheme.SUCCESS_BG else FormTheme.ELEVATED,
+                strokeColor = if (next) FormTheme.SUCCESS_BORDER else FormTheme.LINE,
                 radiusDp = 10f,
                 strokeWidthDp = 1f
             )
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
-            addView(
-                SensorGlyphView(context, glyph, iconColor).apply {
-                    layoutParams = LayoutParams(dp(18), dp(18), Gravity.CENTER)
-                }
-            )
+            glyphView.setColor(if (next || accentIcon) FormTheme.ACCENT else FormTheme.MUTED)
         }
+    }
+
+    private fun buildIconTile(glyph: SensorGlyph, accentIcon: Boolean = false): IconTile {
+        val glyphView = SensorGlyphView(context, glyph, FormTheme.MUTED).apply {
+            layoutParams = LayoutParams(dp(18), dp(18), Gravity.CENTER)
+        }
+        val frame = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            addView(glyphView)
+        }
+        return IconTile(frame, glyphView, accentIcon).apply { setActive(false) }
+    }
+
+    private fun buildBadge(): TextView = TextView(context).apply {
+        textSize = 8.5f
+        letterSpacing = 0.09f
+        typeface = FormTheme.fontBold
+        setPadding(dp(7), dp(2), dp(7), dp(2))
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(6) }
+    }
+
+    private fun styleBadge(badge: TextView, label: String, positive: Boolean) {
+        badge.text = label
+        badge.setTextColor(if (positive) FormTheme.SUCCESS_TEXT else FormTheme.MUTED)
+        badge.background = FormTheme.surfaceDrawable(
+            context,
+            fillColor = if (positive) FormTheme.SUCCESS_BG else FormTheme.ELEVATED,
+            strokeColor = if (positive) FormTheme.SUCCESS_BORDER else FormTheme.LINE,
+            radiusDp = 999f,
+            strokeWidthDp = 1f
+        )
+    }
+
+    private fun setTextIfChanged(view: TextView, text: String) {
+        if (view.text?.toString() != text) view.text = text
     }
 
     private fun buildEyebrow(text: String): TextView = TextView(context).apply {
@@ -722,6 +825,11 @@ class SensorsScreenView(
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
+    private companion object {
+        /** How long "Sure?" stays armed before it goes back to "Forget". */
+        const val FORGET_ARM_TIMEOUT_MS = 4000L
+    }
+
     // ── Monochrome Vector Sensor Glyphs (zero system emojis) ──
 
     private enum class SensorGlyph { POWER, HEART, CADENCE, RADAR, CAMERA, WIFI, BLUETOOTH }
@@ -731,6 +839,13 @@ class SensorsScreenView(
         private val glyph: SensorGlyph,
         color: Int
     ) : View(context) {
+        fun setColor(color: Int) {
+            if (stroke.color == color) return
+            stroke.color = color
+            fill.color = color
+            invalidate()
+        }
+
         private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.color = color
             style = Paint.Style.STROKE

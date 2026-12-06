@@ -14,7 +14,13 @@ data class ComputerPageSpec(
     val showHero: Boolean = true,
     val columns: Int = 2,
     val rows: Int = 3,
-    val grid: List<String> = listOf("speed", "distanceKm", "hr", "cadence", "time", "grade")
+    val grid: List<String> = listOf("speed", "distanceKm", "hr", "cadence", "time", "grade"),
+    /**
+     * Chosen fields that do not fit the current grid size, in slot order after the visible ones.
+     * Kept so that shrinking the grid and growing it again restores them. [grid] is always
+     * exactly the visible fields; only the editor and the saved profile ever look at this.
+     */
+    val overflow: List<String> = emptyList()
 ) {
     fun normalized(): ComputerPageSpec {
         val cols = columns.coerceIn(1, 2)
@@ -26,6 +32,9 @@ data class ComputerPageSpec(
             "avgPower", "np", "if", "tss"
         )
         val filled = grid.toMutableList()
+        // Growing the grid: bring back the fields that were pushed out, in their old slots.
+        val stored = overflow.toMutableList()
+        while (filled.size < needed && stored.isNotEmpty()) filled.add(stored.removeAt(0))
         var idx = 0
         while (filled.size < needed && idx < fallbackPool.size) {
             val candidate = fallbackPool[idx++]
@@ -37,7 +46,8 @@ data class ComputerPageSpec(
         return copy(
             columns = cols,
             rows = r,
-            grid = filled.take(needed)
+            grid = filled.take(needed),
+            overflow = filled.drop(needed) + stored
         )
     }
 
@@ -49,12 +59,17 @@ data class ComputerPageSpec(
         put("rows", norm.rows)
         put("gridSize", norm.columns * norm.rows)
         put("grid", JSONArray().apply { norm.grid.forEach { put(it) } })
+        // Absent when empty so the saved shape is unchanged for pages that never shrank.
+        if (norm.overflow.isNotEmpty()) put("overflow", JSONArray().apply { norm.overflow.forEach { put(it) } })
     }
 
     companion object {
         fun fromJson(o: JSONObject): ComputerPageSpec {
             val gArr = o.optJSONArray("grid") ?: JSONArray()
             val list = (0 until gArr.length()).mapNotNull { gArr.optString(it).takeIf { s -> s.isNotBlank() } }
+            val oArr = o.optJSONArray("overflow")
+            val extra = if (oArr == null) emptyList() else
+                (0 until oArr.length()).mapNotNull { oArr.optString(it).takeIf { s -> s.isNotBlank() } }
             val cols = if (o.has("columns")) o.optInt("columns", 2).coerceIn(1, 2) else 2
             val gridSize = o.optInt("gridSize", 0)
             val inferredRows = when {
@@ -65,11 +80,12 @@ data class ComputerPageSpec(
                 else -> 3
             }.coerceIn(2, 4)
             return ComputerPageSpec(
-                hero = o.optString("hero", "power3s"),
+                hero = o.optText("hero", "power3s"),
                 showHero = o.optBoolean("showHero", true),
                 columns = cols,
                 rows = inferredRows,
-                grid = if (list.isNotEmpty()) list else listOf("speed", "distanceKm", "hr", "cadence", "time", "grade")
+                grid = if (list.isNotEmpty()) list else listOf("speed", "distanceKm", "hr", "cadence", "time", "grade"),
+                overflow = extra
             ).normalized()
         }
     }
@@ -94,8 +110,8 @@ data class SyncedComputerProfile(
                 pagesArr.optJSONObject(it)?.let { p -> ComputerPageSpec.fromJson(p) }
             }
             return SyncedComputerProfile(
-                id = o.optString("id", "default"),
-                name = o.optString("name", "Road"),
+                id = o.optText("id", "default"),
+                name = o.optText("name", "Road"),
                 pages = if (pages.isNotEmpty()) pages else FieldCatalog.defaultProfiles().first().pages
             )
         }
@@ -209,8 +225,8 @@ object FieldFormatter {
         "calories" -> "CALORIES" to s.workKj.toString()
         "ftp" -> "FTP W" to s.ftpWatts.toString()
         "lr" -> "L/R BALANCE" to (s.leftBalancePct?.let { "$it/${100 - it}" } ?: "—")
-        "lapPower" -> "LAP POWER W" to "—"
-        "lastLapPower" -> "LAST LAP W" to "—"
+        "lapPower" -> "LAP POWER W" to (s.currentLap?.avgPower?.toString() ?: "—")
+        "lastLapPower" -> "LAST LAP W" to (s.lastLap?.avgPower?.toString() ?: "—")
         "target" -> "TARGET W" to (s.workoutProgress?.current?.let { step ->
             val lo = step.targetMinWatts
             val hi = step.targetMaxWatts
@@ -225,7 +241,7 @@ object FieldFormatter {
         "hr" -> "HEART RATE" to (s.heartRateBpm?.toString() ?: "—")
         "avgHr" -> "AVG HR BPM" to (s.avgHrBpm?.toString() ?: "—")
         "maxHr" -> "MAX HR BPM" to (s.maxHrBpm?.toString() ?: "—")
-        "lapHr" -> "LAP HR BPM" to "—"
+        "lapHr" -> "LAP HR BPM" to (s.currentLap?.avgHr?.toString() ?: "—")
         "cadence" -> "CADENCE RPM" to (s.cadenceRpm?.toString() ?: "—")
         "avgCadence" -> "AVG CADENCE" to (s.avgCadenceRpm?.toString() ?: "—")
         "speed" -> "SPEED KM/H" to String.format(Locale.US, "%.1f", s.speedKmh)
@@ -236,10 +252,11 @@ object FieldFormatter {
         "grade" -> "GRADE %" to (s.gradePercent?.let { String.format(Locale.US, "%+.1f", it) } ?: "—")
         "time" -> "MOVING TIME" to formatClock(s.movingSec)
         "lap" -> "LAP" to s.lapCount.toString()
-        "lapTime" -> "LAP TIME" to "—"
-        "lapCadence" -> "LAP CADENCE" to "—"
-        "lapDistanceKm" -> "LAP DIST KM" to "—"
-        "lastLapTime" -> "LAST LAP" to "—"
+        "lapTime" -> "LAP TIME" to (s.currentLap?.let { formatClock(it.movingSec.toInt()) } ?: "—")
+        "lapCadence" -> "LAP CADENCE" to (s.currentLap?.avgCadence?.toString() ?: "—")
+        "lapDistanceKm" -> "LAP DIST KM" to
+            (s.currentLap?.let { String.format(Locale.US, "%.2f", it.distanceM / 1000.0) } ?: "—")
+        "lastLapTime" -> "LAST LAP" to (s.lastLap?.let { formatClock(it.movingSec.toInt()) } ?: "—")
         "gear" -> "GEAR" to "—"
         "wbal" -> "W'BAL TANK" to "${s.wBalPercent}%"
         "vam" -> "CLIMB VAM" to (if (s.liveVamMph > 0) s.liveVamMph.toString() else "—")

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What shows from the moment the app is launched until its first frame: Form ground + mark. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/form_ground" />
+    <item
+        android:width="56dp"
+        android:height="56dp"
+        android:drawable="@drawable/ic_form_mark"
+        android:gravity="center" />
+</layer-list>

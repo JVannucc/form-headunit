@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Form "Steel" palette for everything Android draws on the app's behalf (text cursors,
+    selection handles, ripples, dialogs, splash, launcher icon). Same values as ui/FormTheme.kt
+    and form-mobile/src/theme.ts; keep the three in step.
+-->
+<resources>
+    <color name="form_oled_black">#000000</color>
+    <color name="form_ground">#06090C</color>
+    <color name="form_panel">#0E141A</color>
+    <color name="form_elevated">#202A33</color>
+    <color name="form_line">#29323A</color>
+    <color name="form_ink">#F2F4F6</color>
+    <color name="form_muted">#9CA6B0</color>
+    <color name="form_dim">#86939F</color>
+    <color name="form_steel">#8FA8BE</color>
+    <color name="form_slate">#26343F</color>
+    <color name="form_slate_line">#43515E</color>
+    <!-- Steel at 40%: selected text. -->
+    <color name="form_steel_selection">#668FA8BE</color>
+    <!-- Ink at 12%: pressed / ripple highlight on dark surfaces. -->
+    <color name="form_press_highlight">#1FF2F4F6</color>
+</resources>

@@ -56,8 +56,8 @@ data class CourseClimb(
 
     companion object {
         fun fromJson(o: JSONObject): CourseClimb = CourseClimb(
-            category = o.optString("category", "4"),
-            label = o.optString("label", "Climb"),
+            category = o.optText("category", "4"),
+            label = o.optText("label", "Climb"),
             startM = o.optDouble("startKm", 0.0) * 1000.0,
             endM = o.optDouble("endKm", 0.0) * 1000.0,
             lengthM = o.optDouble("lengthM", 0.0),
@@ -93,8 +93,8 @@ data class SyncedCourse(
             val climbsArr = o.optJSONArray("climbs") ?: JSONArray()
             val climbs = (0 until climbsArr.length()).mapNotNull { climbsArr.optJSONObject(it)?.let { c -> CourseClimb.fromJson(c) } }
             return SyncedCourse(
-                id = o.optString("id", "course"),
-                name = o.optString("name", "GPX Route"),
+                id = o.optText("id", "course"),
+                name = o.optText("name", "GPX Route"),
                 distanceKm = o.optDouble("distanceKm", (pts.lastOrNull()?.distanceM ?: 0.0) / 1000.0),
                 elevationGainM = o.optDouble("elevationGainM", 0.0),
                 profile = pts,
@@ -117,5 +117,10 @@ data class ClimbProState(
     val avgGradeRemainingPct: Double,
     val progressFrac: Float,         // 0f..1f across the climb
     val profileSlice: List<CoursePoint>,
-    val offCourseMeters: Double
+    val offCourseMeters: Double,
+    /** The climb's start and end, as distance along the route: the same axis as [profileSlice]. */
+    val climbStartM: Double = 0.0,
+    val climbEndM: Double = 0.0,
+    /** The rider's distance along the route, the same axis again; the profile cursor sits here. */
+    val courseDistanceM: Double = 0.0
 )

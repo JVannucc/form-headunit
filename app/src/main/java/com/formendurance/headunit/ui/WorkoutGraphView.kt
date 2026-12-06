@@ -2,18 +2,19 @@ package com.formendurance.headunit.ui
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.view.View
 import com.formendurance.headunit.model.FlatInterval
 import com.formendurance.headunit.model.RadarTarget
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Height-scaled Form Endurance workout interval bars (matching the Form Trainer & ProfileChart):
  *  - Width proportional to step duration
  *  - Height proportional to %FTP target intensity (bottom-aligned)
- *  - Restrained Steel palette: #315342 done, #75C69B active, #263039–#3A4856 upcoming
+ *  - Restrained Steel palette: STEP_DONE done, ACCENT active, WORKOUT_STEP_UPCOMING upcoming
  *  - Crisp white playhead cursor sweeping across the active interval in real time
  */
 class WorkoutGraphView(context: Context) : View(context) {
@@ -22,16 +23,18 @@ class WorkoutGraphView(context: Context) : View(context) {
     private var elapsedSec: Int = 0
     private var ftpWatts: Int = 250
 
+    private val density = context.resources.displayMetrics.density
     private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = FormTheme.WHITE
-        strokeWidth = 3f
+        strokeWidth = 1.1f * density
     }
     private val ftpLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#339CA6B0")
-        strokeWidth = 1.5f
+        color = FormTheme.WORKOUT_FTP_LINE
+        strokeWidth = 0.55f * density
     }
     private val rect = RectF()
+    private var barWidths = FloatArray(0)
 
     fun update(intervals: List<FlatInterval>, elapsedSec: Int, ftpWatts: Int, radarTargets: List<RadarTarget>) {
         this.intervals = intervals
@@ -45,7 +48,7 @@ class WorkoutGraphView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 0f || h <= 0f || intervals.isEmpty()) return
 
-        val density = resources.displayMetrics.density
+        val n = intervals.size
         val totalSec = intervals.sumOf { it.durationSec }.coerceAtLeast(1).toFloat()
         val maxWatts = (intervals.maxOfOrNull { it.targetMaxWatts ?: ftpWatts } ?: ftpWatts)
             .coerceAtLeast((ftpWatts * 1.15).toInt()).toFloat()
@@ -54,14 +57,26 @@ class WorkoutGraphView(context: Context) : View(context) {
         val ftpY = h - ((ftpWatts / maxWatts).coerceIn(0.1f, 0.95f) * (h - 4f))
         canvas.drawLine(0f, ftpY, w, ftpY, ftpLinePaint)
 
-        val gap = 2.5f * density
+        // Lay the bars out first, so the bars and the playhead share one x mapping and the
+        // row always ends exactly at the right edge, however many short steps there are.
+        val gap = if (n > 1) min(2.5f * density, (w * 0.3f) / (n - 1)) else 0f
         val radius = 3f * density
-        val usableW = (w - gap * (intervals.size - 1)).coerceAtLeast(1f)
+        val usableW = (w - gap * (n - 1)).coerceAtLeast(1f)
+        val minBarW = min(4f, usableW / n)
+        if (barWidths.size != n) barWidths = FloatArray(n)
+        var widthSum = 0f
+        for (i in 0 until n) {
+            barWidths[i] = max((intervals[i].durationSec / totalSec) * usableW, minBarW)
+            widthSum += barWidths[i]
+        }
+        val fit = if (widthSum > usableW) usableW / widthSum else 1f
 
         var x = 0f
         var accSec = 0
-        for (step in intervals) {
-            val stepW = ((step.durationSec / totalSec) * usableW).coerceAtLeast(4f)
+        var playheadX = -1f
+        for (i in 0 until n) {
+            val step = intervals[i]
+            val stepW = barWidths[i] * fit
             val midW = ((step.targetMinWatts ?: (ftpWatts * 0.60).toInt()) +
                 (step.targetMaxWatts ?: (ftpWatts * 0.70).toInt())) / 2f
             val intensity = (midW / maxWatts).coerceIn(0.22f, 1.0f)
@@ -76,19 +91,25 @@ class WorkoutGraphView(context: Context) : View(context) {
                 else -> {
                     // Subtle intensity shading on upcoming Steel bars (no rainbow clutter)
                     val alpha = (130 + (intensity * 125).toInt()).coerceIn(130, 255)
-                    Color.argb(alpha, 0x3A, 0x48, 0x56)
+                    FormTheme.withAlpha(FormTheme.WORKOUT_STEP_UPCOMING, alpha)
                 }
             }
 
             rect.set(x, h - barH, x + stepW, h)
             canvas.drawRoundRect(rect, radius, radius, barPaint)
+
+            if (isActive) {
+                // Inside the active bar, at the fraction of that step already ridden.
+                playheadX = x + ((elapsedSec - accSec).toFloat() / step.durationSec) * stepW
+            }
             x += stepW + gap
             accSec += step.durationSec
         }
 
         // Live progress playhead during active ride
         if (elapsedSec > 0) {
-            val cx = (elapsedSec.coerceAtMost(totalSec.toInt()) / totalSec) * w
+            // No active step means the workout is finished: park the playhead at the end.
+            val cx = (if (playheadX >= 0f) playheadX else x - gap).coerceIn(0f, w)
             canvas.drawLine(cx, 0f, cx, h, cursorPaint)
         }
     }

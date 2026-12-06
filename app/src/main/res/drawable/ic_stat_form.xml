@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Form mark (three stepped bars) for the status bar and notifications. Same geometry as FormMarkView. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="100"
+    android:viewportHeight="100">
+    <path android:fillColor="#FFFFFFFF" android:pathData="M15,14h70v16h-70z" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M15,42h52v16h-52z" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M15,70h30v16h-30z" />
+</vector>

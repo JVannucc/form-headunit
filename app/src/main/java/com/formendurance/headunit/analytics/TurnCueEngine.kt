@@ -26,7 +26,15 @@ class TurnCueEngine {
 
     fun loadCourse(profile: List<CoursePoint>) {
         lastAlertedIdx = -1
-        val pts = profile.filter { it.lat != null && it.lon != null }
+        // Drop repeated points: two identical positions have no bearing between them (it comes
+        // out as due north), which read as a sharp turn or U-turn that is not on the road.
+        val pts = mutableListOf<CoursePoint>()
+        for (p in profile) {
+            if (p.lat == null || p.lon == null) continue
+            val last = pts.lastOrNull()
+            if (last != null && p.distanceM - last.distanceM < 1.0) continue
+            pts += p
+        }
         if (pts.size < 4) {
             cues = emptyList()
             return

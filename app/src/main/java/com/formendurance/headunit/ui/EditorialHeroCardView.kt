@@ -7,7 +7,7 @@ import android.view.View
 /**
  * Pixel-perfect native Android replica of Form Mobile's editorial "Your next session"
  * Overview hero card: full-bleed moody cycling photography on the right, multi-stop dark
- * Steel vignette scrim on the left/bottom, 24dp rounded frame with 1dp #29323a hairline,
+ * Steel vignette scrim on the left/bottom, 24dp rounded frame with 1dp LINE hairline,
  * top-right ↗ arrow, and Inter SemiBold editorial typography.
  */
 class EditorialHeroCardView(context: Context) : View(context) {
@@ -16,9 +16,8 @@ class EditorialHeroCardView(context: Context) : View(context) {
     private var titleText = "Ready to ride"
     private var durationText = "Free ride"
 
-    private val photoBitmap: Bitmap? = runCatching {
-        context.assets.open("art/cycling.jpg").use { BitmapFactory.decodeStream(it) }
-    }.getOrNull()
+    private var photoBitmap: Bitmap? = null
+    private val photoRect = RectF()
 
     private val clipPath = Path()
     private val cardRect = RectF()
@@ -30,7 +29,7 @@ class EditorialHeroCardView(context: Context) : View(context) {
         color = FormTheme.LINE
     }
     private val eyebrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#B4BEC8")
+        color = FormTheme.INK_SOFT
         typeface = FormTheme.fontMedium
     }
     private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -39,7 +38,7 @@ class EditorialHeroCardView(context: Context) : View(context) {
         textAlign = Paint.Align.RIGHT
     }
     private val sportPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#B4BEC8")
+        color = FormTheme.INK_SOFT
         typeface = FormTheme.fontMedium
     }
     private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -48,13 +47,14 @@ class EditorialHeroCardView(context: Context) : View(context) {
         letterSpacing = -0.03f
     }
     private val durationPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#D5DCE2")
+        color = FormTheme.INK_SOFT
         typeface = FormTheme.fontMedium
     }
 
     init {
         isClickable = true
         isFocusable = true
+        foreground = FormTheme.pressable(context, null, 24f)
     }
 
     fun update(eyebrow: String, sport: String, title: String, duration: String) {
@@ -73,15 +73,19 @@ class EditorialHeroCardView(context: Context) : View(context) {
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0 || h <= 0) return
+        FormArtwork.request(context, "art/cycling.jpg", w, h) { art ->
+            photoBitmap = art
+            invalidate()
+        }
         val wf = w.toFloat()
         val hf = h.toFloat()
         scrimLeftPaint.shader = LinearGradient(
             0f, 0f, wf, 0f,
             intArrayOf(
-                Color.parseColor("#FA06090C"),
-                Color.parseColor("#E606090C"),
-                Color.parseColor("#8C06090C"),
-                Color.parseColor("#2E06090C")
+                FormTheme.photoScrim(0xFA),
+                FormTheme.photoScrim(0xE6),
+                FormTheme.photoScrim(0x8C),
+                FormTheme.photoScrim(0x2E)
             ),
             floatArrayOf(0f, 0.38f, 0.68f, 1f),
             Shader.TileMode.CLAMP
@@ -89,9 +93,9 @@ class EditorialHeroCardView(context: Context) : View(context) {
         scrimBottomPaint.shader = LinearGradient(
             0f, hf * 0.35f, 0f, hf,
             intArrayOf(
-                Color.TRANSPARENT,
-                Color.parseColor("#9906090C"),
-                Color.parseColor("#EB06090C")
+                FormTheme.photoScrim(0x00),
+                FormTheme.photoScrim(0x99),
+                FormTheme.photoScrim(0xEB)
             ),
             floatArrayOf(0f, 0.65f, 1f),
             Shader.TileMode.CLAMP
@@ -122,8 +126,8 @@ class EditorialHeroCardView(context: Context) : View(context) {
             val dh = bmp.height * scale
             val dx = (w - dw) * 0.72f
             val dy = (h - dh) * 0.30f
-            val dst = RectF(dx, dy, dx + dw, dy + dh)
-            canvas.drawBitmap(bmp, null, dst, bmpPaint)
+            photoRect.set(dx, dy, dx + dw, dy + dh)
+            canvas.drawBitmap(bmp, null, photoRect, bmpPaint)
         }
 
         // Moody Steel dark vignette scrims
@@ -133,13 +137,15 @@ class EditorialHeroCardView(context: Context) : View(context) {
         // Top row: "Your next session · Today" + "↗"
         eyebrowPaint.textSize = 13f * dp
         arrowPaint.textSize = 20f * dp
-        canvas.drawText(eyebrowText, pad, pad + 14f * dp, eyebrowPaint)
+        // Leave room for the arrow so a long eyebrow stops before it instead of running under it.
+        val eyebrowMaxW = w - pad * 2f - arrowPaint.measureText("↗") - 8f * dp
+        canvas.drawText(clipText(eyebrowText, eyebrowPaint, eyebrowMaxW), pad, pad + 14f * dp, eyebrowPaint)
         canvas.drawText("↗", w - pad, pad + 17f * dp, arrowPaint)
 
         // Bottom-left editorial stack: Sport -> Title -> Duration ↗
         durationPaint.textSize = 14.5f * dp
         val durY = h - pad - 2f * dp
-        canvas.drawText("$durationText   ↗", pad, durY, durationPaint)
+        canvas.drawText(clipText("$durationText   ↗", durationPaint, w - pad * 2f), pad, durY, durationPaint)
 
         titlePaint.textSize = 29f * dp
         val titleY = durY - 28f * dp

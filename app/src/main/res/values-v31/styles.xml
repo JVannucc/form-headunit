@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+        Android 12+ draws its own launch screen before the app's first frame. Left alone it uses
+        the system's light/dark default; this makes it the Form ground with the Form mark.
+    -->
+    <style name="Theme.FormHeadUnit.Splash" parent="Theme.FormHeadUnit">
+        <item name="android:windowSplashScreenBackground">@color/form_ground</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_form_mark_splash</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@color/form_ground</item>
+    </style>
+</resources>

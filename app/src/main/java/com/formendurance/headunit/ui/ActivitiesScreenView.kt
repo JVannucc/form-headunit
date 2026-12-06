@@ -2,9 +2,7 @@ package com.formendurance.headunit.ui
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
 import android.graphics.Paint
@@ -17,7 +15,9 @@ import android.text.TextWatcher
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -41,7 +41,7 @@ import kotlin.math.roundToInt
  * and Activity Detail view (ActivityDetailView in App.tsx):
  *  - Clean "Activities" headline (no eyebrow, no dot, no stats subtitle)
  *  - Pill search box + horizontal sport filter chips (All, Ride, Run, Swim, Gym, Walk, Other)
- *  - Single unified #0E141A grouped card (20dp outer corners, 1dp hairlines between rows)
+ *  - Single unified PANEL grouped card (20dp outer corners, 1dp hairlines between rows)
  *  - 44dp sport icon tile + Type · Date label + Title + Distance · Duration + Forward chevron
  *  - Detail view with cycling hero banner, Summary | Graphs | Splits segmented tabs,
  *    LOAD/TIME/AVG HR cards, How it felt debrief view/editor, Route Map, Power/HR Zones,
@@ -70,14 +70,53 @@ class ActivitiesScreenView(
         SPLITS("Splits")
     }
 
+    /** How a split or trace's speed is shown: km/h, minutes per km, or minutes per 100 m. */
+    private enum class PaceMode { SPEED, RUN, SWIM }
+
     private enum class GlyphKind { RIDER, RUN, SWIM, BARBELL, WALK, HEART, SEARCH, CHEVRON, BACK }
 
     private var allEntries: List<JSONObject> = emptyList()
     private var pendingRideIds: Set<String> = emptySet()
-    private var selectedRide: JSONObject? = null
-    private var activeDetailTab: DetailTab = DetailTab.SUMMARY
-    private var editingDebrief = false
-    private var armedDeleteId: String? = null
+
+    /** What the rider is doing inside one activity's detail. */
+    private sealed class DetailMode {
+        object Viewing : DetailMode()
+        /**
+         * The "How it felt" editor is open. [draft] is what the editor starts from when it has to
+         * be rebuilt (after a tab switch); null means the debrief saved with the ride.
+         */
+        data class EditingDebrief(val draft: RideDebrief?) : DetailMode()
+        /** "Delete activity" was tapped once and waits for the confirming tap. */
+        object DeleteArmed : DetailMode()
+    }
+
+    /**
+     * The whole screen as one value: the list, or one ride's detail on one tab in one mode.
+     * [setScreen] is the only place it changes, and everything on screen is drawn from it, so
+     * "armed for a ride that is not open" or "editing with no ride" cannot be represented.
+     */
+    private sealed class Screen {
+        object List : Screen()
+        data class Detail(val rideId: String, val tab: DetailTab, val mode: DetailMode) : Screen()
+    }
+    private var screen: Screen = Screen.List
+
+    // Views of the detail that is currently built (not state: they are re-created with it).
+    private var debriefEditor: DebriefEditorPanel? = null
+    private var deleteButton: Button? = null
+
+    /** The open ride's parsed detail file, so tab switches and re-draws do not re-read it. */
+    private var cachedDetailId: String? = null
+    private var cachedDetail: JSONObject? = null
+
+    private val disarmDelete = Runnable {
+        val current = screen
+        if (current is Screen.Detail && current.mode is DetailMode.DeleteArmed) {
+            setScreen(current.copy(mode = DetailMode.Viewing))
+        }
+    }
+    private val touchProbe = IntArray(2)
+
     private var activeFilter: SportFilter = SportFilter.ALL
     private var searchQuery: String = ""
 
@@ -99,6 +138,7 @@ class ActivitiesScreenView(
         // ── LIST SURFACE (matching TrainingScreen.tsx) ──
         listScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
+            FormTheme.noOverscroll(this)
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         }
         val listRoot = LinearLayout(context).apply {
@@ -119,7 +159,7 @@ class ActivitiesScreenView(
             }
         )
 
-        // Search input container (minHeight 48dp, #0E141A, 1dp #29323A border, 14dp radius)
+        // Search input container (minHeight 48dp, PANEL, 1dp LINE border, 14dp radius)
         val searchBox = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -145,6 +185,7 @@ class ActivitiesScreenView(
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             setPadding(0, dp(10), 0, dp(10))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            FormTheme.styleInput(this)
         }
         searchClearBtn = TextView(context).apply {
             text = "×"
@@ -157,8 +198,17 @@ class ActivitiesScreenView(
             minHeight = dp(36)
             isClickable = true
             isFocusable = true
+            background = FormTheme.pressable(context, null, 999f)
             setOnClickListener {
                 searchInput.setText("")
+            }
+        }
+        searchInput.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                hideKeyboard()
+                true
+            } else {
+                false
             }
         }
         searchInput.addTextChangedListener(object : TextWatcher {
@@ -178,6 +228,7 @@ class ActivitiesScreenView(
         // Horizontal sport filter pills (All, Ride, Run, Swim, Gym, Walk, Other)
         val filterScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
+            FormTheme.noOverscroll(this)
         }
         val chipRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -239,6 +290,7 @@ class ActivitiesScreenView(
         // ── DETAIL SURFACE (matching ActivityDetailView in App.tsx) ──
         detailScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
+            FormTheme.noOverscroll(this)
             visibility = View.GONE
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         }
@@ -254,56 +306,184 @@ class ActivitiesScreenView(
     fun render(entries: List<JSONObject>, pendingIds: Set<String>) {
         allEntries = entries
         pendingRideIds = pendingIds
+        cachedDetailId = null
+        cachedDetail = null
 
-        val currentId = selectedRide?.optString("id")
-        if (currentId != null) {
-            val match = entries.firstOrNull { it.optString("id") == currentId }
-            if (match != null) {
-                selectedRide = match
-                renderDetail(match)
-            } else {
-                selectedRide = null
-                showListSurface()
+        val current = screen
+        if (current is Screen.Detail) {
+            val editorOpen = current.mode is DetailMode.EditingDebrief && debriefEditor != null
+            when {
+                findEntry(current.rideId) == null -> setScreen(Screen.List)
+                // The rider is typing: new data must not rebuild the editor under them.
+                // The detail is redrawn from the latest data as soon as editing ends.
+                editorOpen -> Unit
+                else -> setScreen(current, dataChanged = true)
             }
         }
         renderList()
     }
 
-    fun isShowingDetail(): Boolean = selectedRide != null
+    fun isShowingDetail(): Boolean = screen is Screen.Detail
 
     /** Returns from Activity Detail back to the Activities list; returns true if handled. */
     fun backToList(): Boolean {
-        if (selectedRide == null) return false
-        selectedRide = null
-        armedDeleteId = null
-        showListSurface()
+        if (screen !is Screen.Detail) return false
+        setScreen(Screen.List)
         return true
     }
 
-    private fun showListSurface() {
-        detailScroll.visibility = View.GONE
-        listScroll.visibility = View.VISIBLE
-    }
+    private fun findEntry(rideId: String): JSONObject? =
+        allEntries.firstOrNull { it.optString("id") == rideId }
 
     private fun openDetail(entry: JSONObject) {
-        selectedRide = entry
-        activeDetailTab = DetailTab.SUMMARY
-        editingDebrief = false
-        armedDeleteId = null
-        renderDetail(entry)
-        listScroll.visibility = View.GONE
-        detailScroll.visibility = View.VISIBLE
-        detailScroll.scrollTo(0, 0)
+        setScreen(Screen.Detail(entry.optString("id"), DetailTab.SUMMARY, DetailMode.Viewing))
+    }
+
+    /**
+     * The single transition. [dataChanged] re-draws the same state from new ride data.
+     *
+     * - A detail for a ride that no longer exists becomes the list.
+     * - While the debrief editor stays open across a re-draw, what was typed is carried over.
+     * - Arming and disarming delete only re-labels the button (no views are rebuilt, so the tap
+     *   that disarmed it still reaches whatever was tapped), and arming starts the timeout.
+     */
+    private fun setScreen(requested: Screen, dataChanged: Boolean = false) {
+        val previous = screen
+        val previousDetail = previous as? Screen.Detail
+        var next = requested
+
+        if (next is Screen.Detail && findEntry(next.rideId) == null) next = Screen.List
+
+        val liveEditor = debriefEditor
+        if (next is Screen.Detail && next.mode is DetailMode.EditingDebrief &&
+            previousDetail != null && previousDetail.rideId == next.rideId &&
+            previousDetail.mode is DetailMode.EditingDebrief && liveEditor != null
+        ) {
+            next = next.copy(mode = DetailMode.EditingDebrief(liveEditor.readDebrief()))
+        }
+        screen = next
+
+        val wasArmed = previousDetail?.mode is DetailMode.DeleteArmed
+        val nowArmed = next is Screen.Detail && next.mode is DetailMode.DeleteArmed
+        if (!nowArmed) removeCallbacks(disarmDelete)
+        if (nowArmed && !wasArmed) {
+            removeCallbacks(disarmDelete)
+            postDelayed(disarmDelete, DELETE_ARM_TIMEOUT_MS)
+        }
+
+        val wasEditing = previousDetail?.mode is DetailMode.EditingDebrief
+        val nowEditing = next is Screen.Detail && next.mode is DetailMode.EditingDebrief
+        if ((wasEditing && !nowEditing) || (previous is Screen.List && next is Screen.Detail)) hideKeyboard()
+
+        when (next) {
+            is Screen.List -> {
+                debriefEditor = null
+                deleteButton = null
+                cachedDetailId = null
+                cachedDetail = null
+                detailBody.removeAllViews()
+                detailScroll.visibility = View.GONE
+                listScroll.visibility = View.VISIBLE
+            }
+            is Screen.Detail -> {
+                val sameRide = previousDetail != null && previousDetail.rideId == next.rideId
+                val onlyArmingChanged = !dataChanged && previousDetail != null && sameRide &&
+                    previousDetail.tab == next.tab &&
+                    previousDetail.mode !is DetailMode.EditingDebrief &&
+                    next.mode !is DetailMode.EditingDebrief &&
+                    detailBody.childCount > 0
+                if (onlyArmingChanged) {
+                    styleDeleteButton(next.mode is DetailMode.DeleteArmed)
+                } else {
+                    val entry = findEntry(next.rideId) ?: return
+                    renderDetail(entry, next)
+                }
+                listScroll.visibility = View.GONE
+                detailScroll.visibility = View.VISIBLE
+                if (!sameRide) detailScroll.scrollTo(0, 0)
+            }
+        }
+    }
+
+    private fun styleDeleteButton(armed: Boolean) {
+        val button = deleteButton ?: return
+        button.text = if (armed) "Tap again to delete activity" else "Delete activity"
+        button.background = FormTheme.pressableSurface(
+            context,
+            fillColor = FormTheme.DANGER_BG,
+            strokeColor = if (armed) FormTheme.DANGER_TEXT else FormTheme.DANGER_BORDER,
+            radiusDp = 14f,
+            strokeWidthDp = 1f
+        )
+    }
+
+    /** A touch anywhere but the armed delete button cancels it; the touch itself still goes through. */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            val current = screen
+            if (current is Screen.Detail && current.mode is DetailMode.DeleteArmed &&
+                !isTouchInside(deleteButton, ev)
+            ) {
+                setScreen(current.copy(mode = DetailMode.Viewing))
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun isTouchInside(target: View?, ev: MotionEvent): Boolean {
+        if (target == null || !target.isShown) return false
+        target.getLocationOnScreen(touchProbe)
+        val x = ev.rawX
+        val y = ev.rawY
+        return x >= touchProbe[0] && x < touchProbe[0] + target.width &&
+            y >= touchProbe[1] && y < touchProbe[1] + target.height
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (!isShown) {
+            // Leaving the screen: an armed delete never waits for the rider to come back.
+            val current = screen
+            if (current is Screen.Detail && current.mode is DetailMode.DeleteArmed) {
+                setScreen(current.copy(mode = DetailMode.Viewing))
+            }
+            hideKeyboard()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(disarmDelete)
+        super.onDetachedFromWindow()
+    }
+
+    /**
+     * Drops focus from whatever text field has it (search, debrief note) and hides the keyboard.
+     * Called when that field is about to leave the screen, so the keyboard cannot stay up over
+     * a screen with nothing to type into.
+     */
+    private fun hideKeyboard() {
+        findFocus()?.clearFocus()
+        val token = windowToken ?: return
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(token, 0)
+    }
+
+    private fun detailFor(rideId: String): JSONObject? {
+        if (cachedDetailId != rideId) {
+            cachedDetail = loadActivityDetail(rideId)
+            cachedDetailId = rideId
+        }
+        return cachedDetail
     }
 
     private fun updateFilterChips() {
         filterChipViews.forEach { (filter, view) ->
             val active = filter == activeFilter
             view.setTextColor(if (active) FormTheme.INK else FormTheme.MUTED)
-            view.background = FormTheme.surfaceDrawable(
+            view.background = FormTheme.pressableSurface(
                 context,
-                fillColor = if (active) FormTheme.ELEVATED else Color.TRANSPARENT,
-                strokeColor = if (active) Color.parseColor("#2EFFFFFF") else FormTheme.LINE,
+                fillColor = if (active) FormTheme.ELEVATED else FormTheme.NO_FILL,
+                strokeColor = if (active) FormTheme.SLATE_LINE else FormTheme.LINE,
                 radiusDp = 999f,
                 strokeWidthDp = 1f
             )
@@ -381,21 +561,22 @@ class ActivitiesScreenView(
             setPadding(dp(14), dp(14), dp(14), dp(14))
             isClickable = true
             isFocusable = true
+            background = FormTheme.pressable(context, null)
             setOnClickListener { openDetail(e) }
         }
 
-        // Left 44dp sport glyph tile (#161E26, #12FFFFFF 1dp border, 12dp radius)
+        // Left 44dp sport glyph tile (BTN_BG, 1dp LINE border, 12dp radius)
         val thumb = FrameLayout(context).apply {
             background = FormTheme.surfaceDrawable(
                 context,
-                fillColor = Color.parseColor("#161E26"),
-                strokeColor = Color.parseColor("#12FFFFFF"),
+                fillColor = FormTheme.BTN_BG,
+                strokeColor = FormTheme.LINE,
                 radiusDp = 12f,
                 strokeWidthDp = 1f
             )
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             addView(
-                SportGlyphView(context, sportGlyphFor(type), Color.parseColor("#C5D2DC")).apply {
+                SportGlyphView(context, sportGlyphFor(type), FormTheme.INK_SOFT).apply {
                     layoutParams = LayoutParams(dp(24), dp(24), Gravity.CENTER)
                 }
             )
@@ -463,13 +644,15 @@ class ActivitiesScreenView(
 
     // ── DETAIL VIEW (matching ActivityDetailView in form-mobile/App.tsx) ──
 
-    private fun renderDetail(e: JSONObject) {
+    private fun renderDetail(e: JSONObject, state: Screen.Detail) {
         detailBody.removeAllViews()
+        debriefEditor = null
+        deleteButton = null
 
         val id = e.optString("id")
         val isPending = id in pendingRideIds
         val isLocalRide = id.startsWith("ride_") || isPending
-        val detail = loadActivityDetail(id)
+        val detail = detailFor(id)
 
         val type = e.optString("type", "Ride").ifBlank { "Ride" }
         val name = e.optString("name", "Ride").ifBlank { "Ride" }
@@ -503,6 +686,7 @@ class ActivitiesScreenView(
             isClickable = true
             isFocusable = true
             setPadding(0, 0, dp(16), 0)
+            background = FormTheme.pressable(context, null, 8f)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener { backToList() }
         }
@@ -540,17 +724,23 @@ class ActivitiesScreenView(
 
         // Full-bleed Sport Hero Card (matching ActivityHero in form-mobile/App.tsx)
         val subtypeKey = e.optString("subtype", "").trim().ifBlank { detail?.optString("subtype", "")?.trim().orEmpty() }
-        val subtypeLabel = if (type.equals("Ride", true) || type.contains("ride", true) || type.contains("cycl", true)) {
+        val isRide = sportGlyphFor(type) == GlyphKind.RIDER
+        val subtypeLabel = if (isRide) {
             val sub = RideSubtype.fromKey(subtypeKey)
             if (subtypeKey.isNotBlank()) "${sub.label} Ride" else type
         } else type
-        val distHeroStr = if (distKm > 0.05) String.format(Locale.US, "%.1f", distKm) else "—"
+        val heroMeta = if (distKm > 0.05) {
+            "$heroDay  ·  ${String.format(Locale.US, "%.1f", distKm)} km"
+        } else {
+            heroDay
+        }
         val heroBanner = ActivityHeroBannerView(context).apply {
             update(
                 sport = subtypeLabel,
                 title = name,
-                meta = "$heroDay  ·  $distHeroStr km",
-                subtype = subtypeKey.takeIf { it.isNotBlank() }
+                meta = heroMeta,
+                // Only Form's cycling artwork exists, so other sports get a plain banner.
+                artworkPath = if (isRide) RideSubtype.fromKey(subtypeKey).assetPath else null
             )
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(172))
         }
@@ -558,12 +748,13 @@ class ActivitiesScreenView(
         detailBody.addView(spacer(dp(12)))
 
         // Segmented Control: Summary | Graphs | Splits (exact mirror of ActivityDetailView)
-        detailBody.addView(buildDetailSegmentedControl(e))
+        detailBody.addView(buildDetailSegmentedControl(state))
         detailBody.addView(spacer(dp(14)))
 
-        when (activeDetailTab) {
+        when (state.tab) {
             DetailTab.SUMMARY -> renderDetailSummaryTab(
                 e = e,
+                state = state,
                 id = id,
                 isLocalRide = isLocalRide,
                 detail = detail,
@@ -582,14 +773,14 @@ class ActivitiesScreenView(
         }
     }
 
-    private fun buildDetailSegmentedControl(e: JSONObject): LinearLayout {
+    private fun buildDetailSegmentedControl(state: Screen.Detail): LinearLayout {
         val track = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             background = FormTheme.surfaceDrawable(context, FormTheme.PANEL, FormTheme.LINE, 999f, 1f)
             setPadding(dp(4), dp(4), dp(4), dp(4))
         }
         DetailTab.values().forEach { tab ->
-            val selected = tab == activeDetailTab
+            val selected = tab == state.tab
             val btn = TextView(context).apply {
                 text = tab.label
                 textSize = 12.5f
@@ -598,14 +789,18 @@ class ActivitiesScreenView(
                 gravity = Gravity.CENTER
                 minimumHeight = dp(38)
                 background = if (selected) {
-                    FormTheme.surfaceDrawable(context, FormTheme.WHITE, null, 999f, 0f)
-                } else null
+                    FormTheme.pressableSurface(context, FormTheme.WHITE, null, 999f, 0f)
+                } else {
+                    FormTheme.pressable(context, null, 999f)
+                }
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
-                    if (activeDetailTab != tab) {
-                        activeDetailTab = tab
-                        renderDetail(e)
+                    val current = screen as? Screen.Detail ?: return@setOnClickListener
+                    if (current.tab != tab) {
+                        // Switching tabs drops an armed delete but keeps a debrief being edited.
+                        val mode = if (current.mode is DetailMode.DeleteArmed) DetailMode.Viewing else current.mode
+                        setScreen(current.copy(tab = tab, mode = mode))
                     }
                 }
             }
@@ -616,6 +811,7 @@ class ActivitiesScreenView(
 
     private fun renderDetailSummaryTab(
         e: JSONObject,
+        state: Screen.Detail,
         id: String,
         isLocalRide: Boolean,
         detail: JSONObject?,
@@ -664,7 +860,7 @@ class ActivitiesScreenView(
         val existingDebrief = RideDebrief.fromJson(detail?.optJSONObject("debrief") ?: e.optJSONObject("debrief"))
         if (existingDebrief != null || isLocalRide) {
             detailBody.addView(spacer(dp(12)))
-            detailBody.addView(buildDebriefSummaryCard(e, id, isLocalRide, existingDebrief))
+            detailBody.addView(buildDebriefSummaryCard(state, id, isLocalRide, existingDebrief))
         }
 
         // Route map card
@@ -688,41 +884,34 @@ class ActivitiesScreenView(
 
         detailBody.addView(spacer(dp(18)))
 
-        // 2-Tap Gloved Delete Activity button
-        val isArmed = armedDeleteId == id
+        // 2-Tap Gloved Delete Activity button. Not offered while the debrief editor is open:
+        // the detail is in exactly one mode, and arming would throw away what is being typed.
+        if (state.mode is DetailMode.EditingDebrief) return
         val deleteBtn = Button(context).apply {
-            text = if (isArmed) "Tap again to delete activity" else "Delete activity"
             isAllCaps = false
             stateListAnimator = null
             textSize = 14f
             typeface = FormTheme.fontSemiBold
             setTextColor(FormTheme.DANGER_TEXT)
-            background = FormTheme.surfaceDrawable(
-                context,
-                fillColor = FormTheme.DANGER_BG,
-                strokeColor = if (isArmed) FormTheme.DANGER_TEXT else FormTheme.DANGER_BORDER,
-                radiusDp = 14f,
-                strokeWidthDp = 1f
-            )
             minHeight = dp(48)
             minimumHeight = dp(48)
             setOnClickListener {
-                if (armedDeleteId == id) {
-                    armedDeleteId = null
-                    selectedRide = null
-                    showListSurface()
-                    onDeleteRide(id)
+                val current = screen as? Screen.Detail ?: return@setOnClickListener
+                if (current.mode is DetailMode.DeleteArmed) {
+                    setScreen(Screen.List)
+                    onDeleteRide(current.rideId)
                 } else {
-                    armedDeleteId = id
-                    renderDetail(e)
+                    setScreen(current.copy(mode = DetailMode.DeleteArmed))
                 }
             }
         }
+        deleteButton = deleteBtn
+        styleDeleteButton(armed = state.mode is DetailMode.DeleteArmed)
         detailBody.addView(deleteBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)))
     }
 
     private fun buildDebriefSummaryCard(
-        e: JSONObject,
+        state: Screen.Detail,
         id: String,
         isLocalRide: Boolean,
         debrief: RideDebrief?
@@ -733,12 +922,14 @@ class ActivitiesScreenView(
             setPadding(dp(14), dp(14), dp(14), dp(14))
         }
 
-        if (editingDebrief) {
+        val editing = state.mode as? DetailMode.EditingDebrief
+        if (editing != null) {
             val editor = DebriefEditorPanel(context).apply {
                 background = null
                 setPadding(0, 0, 0, 0)
-                setDebrief(debrief)
+                setDebrief(editing.draft ?: debrief)
             }
+            debriefEditor = editor
             card.addView(editor)
             card.addView(spacer(dp(12)))
             val btnRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
@@ -749,12 +940,12 @@ class ActivitiesScreenView(
                 textSize = 13.5f
                 typeface = FormTheme.fontSemiBold
                 setTextColor(FormTheme.INK)
-                background = FormTheme.surfaceDrawable(context, FormTheme.BTN_BG, FormTheme.BTN_BORDER, 12f, 1f)
+                background = FormTheme.pressableSurface(context, FormTheme.BTN_BG, FormTheme.BTN_BORDER, 12f, 1f)
                 minHeight = dp(44)
                 minimumHeight = dp(44)
                 setOnClickListener {
-                    editingDebrief = false
-                    renderDetail(e)
+                    val current = screen as? Screen.Detail ?: return@setOnClickListener
+                    setScreen(current.copy(mode = DetailMode.Viewing))
                 }
             }
             val saveBtn = Button(context).apply {
@@ -764,12 +955,15 @@ class ActivitiesScreenView(
                 textSize = 13.5f
                 typeface = FormTheme.fontBold
                 setTextColor(FormTheme.BLACK)
-                background = FormTheme.surfaceDrawable(context, FormTheme.WHITE, FormTheme.WHITE, 12f, 0f)
+                background = FormTheme.pressableSurface(context, FormTheme.WHITE, FormTheme.WHITE, 12f, 0f)
                 minHeight = dp(44)
                 minimumHeight = dp(44)
                 setOnClickListener {
-                    editingDebrief = false
-                    onUpdateDebrief(id, editor.readDebrief())
+                    val current = screen as? Screen.Detail ?: return@setOnClickListener
+                    val entered = editor.readDebrief()
+                    // Leave editing first, then save: the save re-renders this screen with the new debrief.
+                    setScreen(current.copy(mode = DetailMode.Viewing))
+                    onUpdateDebrief(id, entered)
                 }
             }
             btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(44), 1f))
@@ -800,12 +994,16 @@ class ActivitiesScreenView(
                     setTextColor(FormTheme.DOT_ACCENT)
                     textSize = 12.5f
                     typeface = FormTheme.fontSemiBold
-                    setPadding(dp(8), dp(2), dp(2), dp(2))
+                    gravity = Gravity.CENTER
+                    minHeight = dp(36)
+                    minWidth = dp(48)
+                    setPadding(dp(10), dp(2), dp(10), dp(2))
                     isClickable = true
                     isFocusable = true
+                    background = FormTheme.pressable(context, null, 8f)
                     setOnClickListener {
-                        editingDebrief = true
-                        renderDetail(e)
+                        val current = screen as? Screen.Detail ?: return@setOnClickListener
+                        setScreen(current.copy(mode = DetailMode.EditingDebrief(draft = null)))
                     }
                 }
             )
@@ -910,13 +1108,7 @@ class ActivitiesScreenView(
     }
 
     private fun buildZoneCard(zoneObj: JSONObject, rows: JSONArray): LinearLayout {
-        val zoneColors = intArrayOf(
-            Color.parseColor("#42B77D"),
-            Color.parseColor("#9AC460"),
-            Color.parseColor("#E4BC58"),
-            Color.parseColor("#EC8B50"),
-            Color.parseColor("#E45E60")
-        )
+        val zoneColors = FormTheme.ZONE_RAMP
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             background = FormTheme.surfaceDrawable(context, FormTheme.PANEL, FormTheme.LINE, 16f, 1f)
@@ -1008,24 +1200,10 @@ class ActivitiesScreenView(
             }
             row.addView(leftCol)
 
-            val track = FrameLayout(context).apply {
-                background = FormTheme.surfaceDrawable(context, FormTheme.ELEVATED, null, 999f, 0f)
+            val track = FractionBarView(context, pct.coerceIn(0, 100) / 100f, barColor, dp(6)).apply {
                 layoutParams = LinearLayout.LayoutParams(0, dp(8), 1f).apply {
                     marginStart = dp(8)
                     marginEnd = dp(8)
-                }
-            }
-            val fillFrac = (pct.coerceIn(0, 100) / 100f)
-            if (fillFrac > 0f) {
-                val fillView = View(context).apply {
-                    background = FormTheme.surfaceDrawable(context, barColor, null, 999f, 0f)
-                }
-                track.addView(fillView)
-                track.post {
-                    val w = track.width
-                    if (w > 0) {
-                        fillView.layoutParams = FrameLayout.LayoutParams((w * fillFrac).toInt().coerceAtLeast(dp(6)), dp(8))
-                    }
                 }
             }
             row.addView(track)
@@ -1055,31 +1233,53 @@ class ActivitiesScreenView(
         val color: Int,
         val precision: Int,
         val inverted: Boolean,
-        val format: String? = null
+        val paceMode: PaceMode? = null
     )
+
+    /**
+     * The one place that decides how pace is shown for an activity, for both Graphs and Splits:
+     * what the phone recorded wins, otherwise the activity type decides (swim, run or walk, speed).
+     */
+    private fun resolvePaceMode(type: String, detail: JSONObject?): PaceMode {
+        val recorded = detail?.optString("paceMode")?.trim()?.lowercase(Locale.US).orEmpty()
+        if (recorded.isNotEmpty()) {
+            return when (recorded) {
+                "speed" -> PaceMode.SPEED
+                "swim" -> PaceMode.SWIM
+                else -> PaceMode.RUN
+            }
+        }
+        val t = type.lowercase(Locale.US)
+        return when {
+            t.contains("swim") -> PaceMode.SWIM
+            t.contains("run") || t.contains("walk") -> PaceMode.RUN
+            else -> PaceMode.SPEED
+        }
+    }
 
     private fun renderDetailGraphsTab(type: String, detail: JSONObject?) {
         val streamsObj = detail?.optJSONObject("streams")
-        val paceMode = detail?.optString("paceMode")?.takeIf { it.isNotBlank() }
-            ?: if (type.lowercase(Locale.US).contains("swim")) "swim"
-            else if (type.lowercase(Locale.US).contains("run") || type.lowercase(Locale.US).contains("walk")) "run"
-            else "speed"
+        val paceMode = resolvePaceMode(type, detail)
 
         val candidates = listOf(
-            TraceChartSpec("heartRate", "Heart rate", "bpm", Color.parseColor("#F58E67"), 0, false),
-            TraceChartSpec("power", "Power", "W", Color.parseColor("#6E95E7"), 0, false),
+            TraceChartSpec("heartRate", "Heart rate", "bpm", FormTheme.TRACE_HEART_RATE, 0, false),
+            TraceChartSpec("power", "Power", "W", FormTheme.TRACE_POWER, 0, false),
             TraceChartSpec(
                 "pace",
-                if (paceMode == "speed") "Speed" else "Pace",
-                if (paceMode == "speed") "km/h" else if (paceMode == "swim") "/100m" else "/km",
-                Color.parseColor("#63B6AA"),
-                if (paceMode == "speed") 1 else 0,
-                paceMode != "speed",
+                if (paceMode == PaceMode.SPEED) "Speed" else "Pace",
+                when (paceMode) {
+                    PaceMode.SPEED -> "km/h"
+                    PaceMode.SWIM -> "/100m"
+                    PaceMode.RUN -> "/km"
+                },
+                FormTheme.TRACE_PACE,
+                if (paceMode == PaceMode.SPEED) 1 else 0,
+                paceMode != PaceMode.SPEED,
                 paceMode
             ),
-            TraceChartSpec("altitude", "Elevation", "m", Color.parseColor("#A78BD7"), 0, false),
-            TraceChartSpec("cadence", "Cadence", if (paceMode == "run") "spm" else "rpm", Color.parseColor("#C28B55"), 0, false),
-            TraceChartSpec("grade", "Grade", "%", Color.parseColor("#D98AAF"), 1, false)
+            TraceChartSpec("altitude", "Elevation", "m", FormTheme.TRACE_ELEVATION, 0, false),
+            TraceChartSpec("cadence", "Cadence", if (paceMode == PaceMode.RUN) "spm" else "rpm", FormTheme.TRACE_CADENCE, 0, false),
+            TraceChartSpec("grade", "Grade", "%", FormTheme.TRACE_GRADE, 1, false)
         )
 
         val populated = candidates.mapNotNull { spec ->
@@ -1166,10 +1366,7 @@ class ActivitiesScreenView(
 
     private fun renderDetailSplitsTab(type: String, detail: JSONObject?) {
         val splitsArr = detail?.optJSONArray("splits")
-        val paceMode = detail?.optString("paceMode")?.takeIf { it.isNotBlank() }
-            ?: if (type.lowercase(Locale.US).contains("swim")) "swim"
-            else if (type.lowercase(Locale.US).contains("run")) "run"
-            else "speed"
+        val paceMode = resolvePaceMode(type, detail)
 
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -1202,6 +1399,8 @@ class ActivitiesScreenView(
         }
 
         val poweredCount = splits.count { it.has("averagePower") && !it.isNull("averagePower") && it.optDouble("averagePower", 0.0) > 0 }
+        // One rule for header, bars and rows: power is the measure only when at least two
+        // splits have it; a lone reading is not enough to compare splits by.
         val powered = poweredCount >= 2
 
         fun effortOf(sp: JSONObject): Double? {
@@ -1251,11 +1450,11 @@ class ActivitiesScreenView(
             val hr = if (sp.has("averageHr") && !sp.isNull("averageHr")) sp.optInt("averageHr", 0).takeIf { it > 0 } else null
 
             val primary = when {
-                pwr != null -> "$pwr W"
-                km > 0 && secs > 0 && paceMode == "speed" -> String.format(Locale.US, "%.1f km/h", (km / (secs / 3600.0)))
+                powered && pwr != null -> "$pwr W"
+                km > 0 && secs > 0 && paceMode == PaceMode.SPEED -> String.format(Locale.US, "%.1f km/h", (km / (secs / 3600.0)))
                 km > 0 && secs > 0 -> {
-                    val paceSec = if (paceMode == "swim") secs / (km * 10.0) else secs / km
-                    "${formatClockShort(paceSec.roundToInt())}${if (paceMode == "swim") "/100m" else "/km"}"
+                    val paceSec = if (paceMode == PaceMode.SWIM) secs / (km * 10.0) else secs / km
+                    "${formatClockShort(paceSec.roundToInt())}${if (paceMode == PaceMode.SWIM) "/100m" else "/km"}"
                 }
                 else -> "—"
             }
@@ -1303,25 +1502,13 @@ class ActivitiesScreenView(
 
             val effort = effortOf(sp)
             val frac = if (peak > 0.0 && effort != null) (effort / peak).toFloat().coerceIn(0.06f, 1f) else 0f
-            val track = FrameLayout(context).apply {
-                background = FormTheme.surfaceDrawable(context, FormTheme.ELEVATED, null, 999f, 0f)
+            val track = FractionBarView(
+                context,
+                frac,
+                if (powered) FormTheme.TRACE_POWER else FormTheme.TRACE_PACE,
+                dp(6)
+            ).apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6))
-            }
-            if (frac > 0f) {
-                val fill = View(context).apply {
-                    background = FormTheme.surfaceDrawable(
-                        context,
-                        if (powered) Color.parseColor("#6E95E7") else Color.parseColor("#63B6AA"),
-                        null,
-                        999f,
-                        0f
-                    )
-                }
-                track.addView(fill)
-                track.post {
-                    val w = track.width
-                    if (w > 0) fill.layoutParams = FrameLayout.LayoutParams((w * frac).toInt().coerceAtLeast(dp(6)), dp(6))
-                }
             }
             rowBlock.addView(track)
             card.addView(rowBlock)
@@ -1380,6 +1567,34 @@ class ActivitiesScreenView(
         else String.format(Locale.US, "%d:%02d", m, rem)
     }
 
+    /**
+     * A rounded track with a filled part [fraction] of its width. It draws from its own size at
+     * draw time, so it is right on the first frame and after any re-layout (no post needed).
+     */
+    private class FractionBarView(
+        context: Context,
+        private val fraction: Float,
+        fillColor: Int,
+        private val minFillPx: Int
+    ) : View(context) {
+        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = FormTheme.ELEVATED }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = fillColor }
+        private val bar = RectF()
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            val radius = h / 2f
+            bar.set(0f, 0f, w, h)
+            canvas.drawRoundRect(bar, radius, radius, trackPaint)
+            if (fraction > 0f) {
+                bar.set(0f, 0f, (w * fraction).coerceAtLeast(minFillPx.toFloat()).coerceAtMost(w), h)
+                canvas.drawRoundRect(bar, radius, radius, fillPaint)
+            }
+        }
+    }
+
     private class RoutePreviewView(
         context: Context,
         private val points: List<Pair<Double, Double>>
@@ -1389,7 +1604,7 @@ class ActivitiesScreenView(
             strokeWidth = 1f
         }
         private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#3375C69B")
+            color = FormTheme.ROUTE_GLOW
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
@@ -1411,7 +1626,7 @@ class ActivitiesScreenView(
             if (w <= 0f || h <= 0f || points.size < 2) return
             val dp = resources.displayMetrics.density
 
-            canvas.drawColor(Color.parseColor("#0A1016"))
+            canvas.drawColor(FormTheme.CHART_WELL)
             canvas.drawLine(0f, h * 0.33f, w, h * 0.33f, gridPaint)
             canvas.drawLine(0f, h * 0.67f, w, h * 0.67f, gridPaint)
             canvas.drawLine(w * 0.33f, 0f, w * 0.33f, h, gridPaint)
@@ -1470,7 +1685,7 @@ class ActivitiesScreenView(
 
         init {
             orientation = VERTICAL
-            background = FormTheme.surfaceDrawable(context, Color.parseColor("#0A1016"), FormTheme.LINE, 12f, 1f)
+            background = FormTheme.surfaceDrawable(context, FormTheme.CHART_WELL, FormTheme.LINE, 12f, 1f)
             setPadding(dp(12), dp(10), dp(12), dp(10))
 
             val header = LinearLayout(context).apply {
@@ -1527,8 +1742,8 @@ class ActivitiesScreenView(
         }
 
         private fun formatVal(v: Double): String {
-            if (spec.format == "run" || spec.format == "swim") {
-                return "${formatClockShort(v.roundToInt())}${if (spec.format == "swim") "/100m" else "/km"}"
+            if (spec.paceMode == PaceMode.RUN || spec.paceMode == PaceMode.SWIM) {
+                return "${formatClockShort(v.roundToInt())}${if (spec.paceMode == PaceMode.SWIM) "/100m" else "/km"}"
             }
             val fmt = if (spec.precision > 0) "%.${spec.precision}f" else "%.0f"
             return "${String.format(Locale.US, fmt, v)} ${spec.unit}".trim()
@@ -1561,8 +1776,8 @@ class ActivitiesScreenView(
             override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
                 super.onSizeChanged(w, h, oldw, oldh)
                 if (h > 0) {
-                    val topColor = (spec.color and 0x00FFFFFF) or 0x55000000
-                    val botColor = (spec.color and 0x00FFFFFF) or 0x06000000
+                    val topColor = FormTheme.withAlpha(spec.color, FormTheme.CHART_FILL_TOP_ALPHA)
+                    val botColor = FormTheme.withAlpha(spec.color, FormTheme.CHART_FILL_BOTTOM_ALPHA)
                     fillPaint.shader = LinearGradient(
                         0f, 0f, 0f, h.toFloat(),
                         intArrayOf(topColor, botColor),
@@ -1572,21 +1787,41 @@ class ActivitiesScreenView(
                 }
             }
 
+            private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+            private var downX = 0f
+            private var downY = 0f
+            private var scrubLocked = false
+
+            /**
+             * Touching the chart shows the value under the finger at once, but the page keeps
+             * its vertical scroll until the finger has clearly moved sideways. Only then does
+             * the chart take the gesture for itself.
+             */
             override fun onTouchEvent(event: MotionEvent): Boolean {
                 val w = width.toFloat().coerceAtLeast(1f)
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
-                        parent?.requestDisallowInterceptTouchEvent(true)
+                        downX = event.x
+                        downY = event.y
+                        scrubLocked = false
                         onScrub((event.x / w).coerceIn(0f, 1f))
                         return true
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        parent?.requestDisallowInterceptTouchEvent(true)
+                        if (!scrubLocked) {
+                            val dx = kotlin.math.abs(event.x - downX)
+                            val dy = kotlin.math.abs(event.y - downY)
+                            if (dx > touchSlop && dx > dy) {
+                                scrubLocked = true
+                                parent?.requestDisallowInterceptTouchEvent(true)
+                            }
+                        }
                         onScrub((event.x / w).coerceIn(0f, 1f))
                         return true
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        parent?.requestDisallowInterceptTouchEvent(false)
+                        if (scrubLocked) parent?.requestDisallowInterceptTouchEvent(false)
+                        scrubLocked = false
                         onScrub(null)
                         return true
                     }
@@ -1797,6 +2032,11 @@ class ActivitiesScreenView(
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
+    private companion object {
+        /** How long "Tap again to delete activity" stays armed. */
+        const val DELETE_ARM_TIMEOUT_MS = 4000L
+    }
+
     // ── Monochrome Vector Glyphs (matching form-mobile Phosphor icons, zero emojis) ──
 
     private class SportGlyphView(
@@ -1925,7 +2165,9 @@ class ActivitiesScreenView(
         private var sportText = "Ride"
         private var titleText = "Ride"
         private var metaText = ""
-        private var photoBitmap: Bitmap? = RideTypeCardsView.loadArtwork(context, "art/cycling.jpg")
+        private var assetPath: String? = null
+        private var photoBitmap: Bitmap? = null
+        private val photoRect = RectF()
 
         private val clipPath = Path()
         private val rect = RectF()
@@ -1936,26 +2178,42 @@ class ActivitiesScreenView(
             color = FormTheme.LINE
         }
         private val sportPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#D2DCE2")
+            color = FormTheme.INK_SOFT
             typeface = FormTheme.fontMedium
         }
         private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
+            color = FormTheme.WHITE
             typeface = FormTheme.fontSemiBold
             letterSpacing = -0.03f
         }
         private val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#D2DCE2")
+            color = FormTheme.INK_SOFT
             typeface = FormTheme.fontRegular
         }
 
-        fun update(sport: String, title: String, meta: String, subtype: String? = null) {
+        /** [artworkPath] is the artwork asset for this sport, or null for a plain banner. */
+        fun update(sport: String, title: String, meta: String, artworkPath: String? = null) {
             sportText = sport
             titleText = title
             metaText = meta
-            val assetPath = RideSubtype.fromKey(subtype).assetPath
-            photoBitmap = RideTypeCardsView.loadArtwork(context, assetPath)
+            if (artworkPath != assetPath) {
+                assetPath = artworkPath
+                photoBitmap = null
+                requestArtwork()
+            }
             invalidate()
+        }
+
+        /** Asks for the photo at this view's size; decoded off the main thread, cached after. */
+        private fun requestArtwork() {
+            val wanted = assetPath ?: return
+            if (width <= 0 || height <= 0) return
+            FormArtwork.request(context, wanted, width, height) { art ->
+                if (wanted == assetPath) {
+                    photoBitmap = art
+                    invalidate()
+                }
+            }
         }
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -1964,13 +2222,14 @@ class ActivitiesScreenView(
             scrimPaint.shader = LinearGradient(
                 0f, 0f, 0f, h.toFloat(),
                 intArrayOf(
-                    Color.parseColor("#660B1015"),
-                    Color.parseColor("#990B1015"),
-                    Color.parseColor("#F006090C")
+                    FormTheme.photoScrim(0x66),
+                    FormTheme.photoScrim(0x99),
+                    FormTheme.photoScrim(0xF0)
                 ),
                 floatArrayOf(0f, 0.45f, 1f),
                 Shader.TileMode.CLAMP
             )
+            requestArtwork()
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -1988,7 +2247,7 @@ class ActivitiesScreenView(
 
             canvas.save()
             canvas.clipPath(clipPath)
-            canvas.drawColor(Color.parseColor("#101820"))
+            canvas.drawColor(FormTheme.PANEL)
 
             photoBitmap?.let { bmp ->
                 val scale = maxOf(w / bmp.width.toFloat(), h / bmp.height.toFloat())
@@ -1996,10 +2255,12 @@ class ActivitiesScreenView(
                 val dh = bmp.height * scale
                 val dx = (w - dw) * 0.65f
                 val dy = (h - dh) * 0.30f
-                canvas.drawBitmap(bmp, null, RectF(dx, dy, dx + dw, dy + dh), bmpPaint)
+                photoRect.set(dx, dy, dx + dw, dy + dh)
+                canvas.drawBitmap(bmp, null, photoRect, bmpPaint)
             }
 
-            canvas.drawRect(rect, scrimPaint)
+            // The scrim only helps text over a photo; a plain banner keeps the clean PANEL colour.
+            if (assetPath != null) canvas.drawRect(rect, scrimPaint)
 
             sportPaint.textSize = 12f * dp
             canvas.drawText(sportText.uppercase(Locale.US), pad, pad + 12f * dp, sportPaint)

@@ -5,6 +5,7 @@ import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.ServiceConnection
 import android.graphics.Canvas
 import android.graphics.Color
@@ -36,6 +37,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.widget.TextViewCompat
 import com.formendurance.headunit.model.ComputerPageSpec
+import com.formendurance.headunit.model.CrashAlert
 import com.formendurance.headunit.model.FieldCatalog
 import com.formendurance.headunit.model.FieldFormatter
 import com.formendurance.headunit.model.LiveRideSnapshot
@@ -82,21 +84,61 @@ class HeadUnitActivity : AppCompatActivity() {
     private var recorder: RideRecorderService? = null
 
     private val uiHandler = Handler(Looper.getMainLooper())
-    private var currentSnap = LiveRideSnapshot()
+    // Read by the companion link from Bluetooth threads to refuse firmware updates mid-ride.
+    @Volatile private var currentSnap = LiveRideSnapshot()
     private var cachedProfile = com.formendurance.headunit.model.AthleteProfile()
     private var syncStatus = "BLE Ready"
     private var ridePage = 0
-    private var showingTrainerRemote = false
-    private var showingDjiSheet = false
-    private var showingPostRideSummary = false
-    private var currentMainTab = "overview"
+
+    private enum class MainTab(val key: String) {
+        OVERVIEW("overview"), ACTIVITIES("activities"), SCREENS("screens"), SENSORS("sensors")
+    }
+
+    /**
+     * What is on screen, as one value. [show] is the only place it changes and the only place
+     * view visibility is set, so the views can never disagree with it or with each other.
+     */
+    private sealed class Screen {
+        /** Idle shell: one of the bottom-nav tabs. */
+        data class Tab(val tab: MainTab) : Screen()
+        /** Live ride HUD. */
+        object Ride : Screen()
+        /** Screens editor opened from the ride's quick drawer; Done or Back returns to the ride. */
+        object EditFieldsMidRide : Screen()
+        /** Finish / save / discard sheet. The ride is paused, not ended, while this shows. */
+        object PostRideSummary : Screen()
+        /** Camera remote, opened over [returnTo]. */
+        data class DjiSheet(val returnTo: Screen) : Screen()
+        /** Smart-trainer remote control. */
+        object TrainerRemote : Screen()
+        /** Route list and route pages, opened from Overview or from the ride's quick drawer. */
+        data class Routes(val returnTo: Screen) : Screen()
+        /** Form's own Wi-Fi network picker, opened over [returnTo]. */
+        data class Wifi(val returnTo: Screen) : Screen()
+    }
+
+    private var screen: Screen = Screen.Tab(MainTab.OVERVIEW)
+    private fun isOnTab(tab: MainTab): Boolean = (screen as? Screen.Tab)?.tab == tab
+
+    /** A trainer session stays live while the camera sheet is open over it. */
+    private val Screen.keepsTrainerAlive: Boolean
+        get() = this is Screen.TrainerRemote || (this is Screen.DjiSheet && returnTo is Screen.TrainerRemote)
+    private val inTrainerSession: Boolean get() = screen.keepsTrainerAlive
+
+    /** Quick drawer over the ride HUD. Discard needs two taps; the first only arms it. */
+    private sealed class Drawer {
+        object Closed : Drawer()
+        data class Open(val discardArmed: Boolean = false) : Drawer()
+    }
+    private var drawer: Drawer = Drawer.Closed
+    private val quickDrawerOpen: Boolean get() = drawer is Drawer.Open
+
     private var lastTrainerSnap = TrainerRemoteSnapshot()
 
     // Computer profiles state
     private var computerProfiles: MutableList<SyncedComputerProfile> = mutableListOf()
     private var activeProfileIndex = 0
     private var editingPageIndex = 0
-    private var returnToRideAfterEdit = false
 
     // Sensors scan state
     private var isScanningSensors = false
@@ -113,7 +155,6 @@ class HeadUnitActivity : AppCompatActivity() {
     private lateinit var climbProView: ClimbProView
     private lateinit var radarOverlay: RadarOverlayView
     private lateinit var splashOverlay: FormSplashOverlayView
-    private var selectedCourseIndex = -1 // -1 = no GPX course loaded
     private var liveTrackEnabled = true
     private var lastLiveRelaySec = -1
 
@@ -135,6 +176,10 @@ class HeadUnitActivity : AppCompatActivity() {
     private lateinit var rideView: LinearLayout
     private lateinit var postRideSummaryView: PostRideSummaryView
     private lateinit var activitiesView: ActivitiesScreenView
+    private lateinit var routesView: RoutesView
+    private lateinit var wifiPickerView: WifiPickerView
+    private lateinit var phoneApprovalView: PhoneApprovalView
+    private var formKeyboard: FormKeyboard? = null
     private lateinit var screensView: ScreensEditorView
     private lateinit var sensorsView: SensorsScreenView
     private lateinit var trainerView: LinearLayout
@@ -156,6 +201,7 @@ class HeadUnitActivity : AppCompatActivity() {
     private lateinit var freeRideSubtitleText: TextView
     private lateinit var homeRideTypeCards: RideTypeCardsView
     private lateinit var routesChipText: TextView
+    private lateinit var freeRideTitleText: TextView
     private lateinit var profileChipText: TextView
     private lateinit var weekDoneText: TextView
     private lateinit var weekRightText: TextView
@@ -215,8 +261,7 @@ class HeadUnitActivity : AppCompatActivity() {
     private lateinit var drawerLiveBtn: Button
     private lateinit var drawerDjiBtn: Button
     private lateinit var drawerDiscardBtn: Button
-    private var quickDrawerOpen = false
-    private var armedDiscardRide = false
+    private lateinit var drawerRouteBtn: Button
     private val autoDismissDrawerRunnable = Runnable { setQuickDrawerOpen(false) }
 
     private var volDownHandledLong = false
@@ -226,9 +271,14 @@ class HeadUnitActivity : AppCompatActivity() {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             val svc = (binder as RideRecorderService.LocalBinder).service
             recorder = svc
+            // Bound after this screen was already on show: onStart had no service to tell.
+            if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                svc.uiShown(this@HeadUnitActivity)
+            }
             svc.onSnapshot = { snap -> runOnUiThread { renderSnapshot(snap) } }
             svc.onCrashSosFire = { lat, lon ->
                 val p = cachedProfile
+                // Returns whether a phone was there to take it; the service retries until one is.
                 companionServer.sendLiveTrackEvent(
                     JSONObject().apply {
                         put("type", "CRASH_SOS")
@@ -244,7 +294,7 @@ class HeadUnitActivity : AppCompatActivity() {
                 refreshHomeWorkout()
                 renderStatusBar()
             }
-            if (currentMainTab == "sensors") renderSensorsView(force = true)
+            if (isOnTab(MainTab.SENSORS)) renderSensorsView(force = true)
         }
         override fun onServiceDisconnected(name: ComponentName?) { recorder = null }
     }
@@ -258,7 +308,9 @@ class HeadUnitActivity : AppCompatActivity() {
         buildUi()
         hideSystemBars()
         page3Track.offlineMaps = offlineMaps
-        requestRuntimePermissions()
+        // On a dedicated unit this grants the app's permissions by policy, so the stock
+        // Android permission pop-ups never appear.
+        com.formendurance.headunit.device.FormDeviceStyle.applyIfDedicatedUnit(this)
 
         val svcIntent = Intent(this, RideRecorderService::class.java)
         startForegroundService(svcIntent)
@@ -273,14 +325,31 @@ class HeadUnitActivity : AppCompatActivity() {
             context = this,
             store = store,
             onWorkoutsUpdated = {
+                val profilesBefore = computerProfiles.toList()
                 loadOrInitComputerProfiles()
-                rebuildDynamicRidePages()
                 refreshHomeWorkout()
-                if (currentMainTab == "activities") refreshActivitiesView()
-                if (currentMainTab == "screens") bindScreensEditor(midRide = returnToRideAfterEdit)
-                if (currentMainTab == "sensors") renderSensorsView(force = true)
+                // Only rebuild the ride pages and the editor when the sync really changed the
+                // screen profiles; re-binding on every sync threw away an edit in progress.
+                if (computerProfiles != profilesBefore) {
+                    rebuildDynamicRidePages()
+                    when (screen) {
+                        Screen.Tab(MainTab.SCREENS) -> bindScreensEditor(midRide = false)
+                        is Screen.EditFieldsMidRide -> bindScreensEditor(midRide = true)
+                        else -> Unit
+                    }
+                }
+                if (isOnTab(MainTab.ACTIVITIES)) refreshActivitiesView()
+                if (isOnTab(MainTab.SENSORS)) renderSensorsView(force = true)
+                // The sync may have added or removed routes under an open route list.
+                if (screen is Screen.Routes) bindRoutesView(fromTop = false)
             },
             onStatusChanged = { s -> runOnUiThread { syncStatus = s; renderStatusBar() } },
+            isRideInProgress = { currentSnap.isRecording },
+            // A phone this unit has not met: the rider answers on the unit's own screen.
+            onPhoneApprovalNeeded = { phoneName, decide ->
+                if (::phoneApprovalView.isInitialized) phoneApprovalView.show(phoneName, decide) else decide(false)
+            },
+            onPhoneApprovalCancelled = { if (::phoneApprovalView.isInitialized) phoneApprovalView.dismiss() },
             onTrainerLinkReceived = { origin, code, secret ->
                 openTrainerRemote(origin, code, secret)
             },
@@ -296,29 +365,31 @@ class HeadUnitActivity : AppCompatActivity() {
         companionServer.start()
         refreshHomeWorkout()
         maybeEnterKioskMode()
+        // Last, once everything the result callback touches exists: if Android rebuilds the
+        // activity while a request is still open, it answers the new request on the spot.
+        requestRuntimePermissions()
     }
 
     override fun onStart() {
         super.onStart()
-        recorder?.wakeFromStandby()
+        recorder?.uiShown(this)
         companionServer.start()
         updateKeepScreenOn()
-        if (!currentSnap.isRecording && !showingTrainerRemote) {
+        if (!currentSnap.isRecording && !inTrainerSession) {
             splashOverlay.playWake(currentSnap.batteryPercent)
         }
-        if (currentMainTab == "sensors") renderSensorsView(force = true)
+        if (isOnTab(MainTab.SENSORS)) renderSensorsView(force = true)
     }
 
     override fun onStop() {
         super.onStop()
         updateKeepScreenOn()
-        if (!currentSnap.isRecording && !showingTrainerRemote) {
-            recorder?.enterStandbyIfIdle()
-        }
+        // The service itself refuses to sleep during a ride or while another screen is showing.
+        if (!inTrainerSession) recorder?.uiHidden(this)
     }
 
     private fun updateKeepScreenOn() {
-        val keepAwake = currentSnap.isRecording || showingTrainerRemote
+        val keepAwake = currentSnap.isRecording || inTrainerSession
         if (keepAwake) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
@@ -331,7 +402,11 @@ class HeadUnitActivity : AppCompatActivity() {
         offlineMaps.closeAll()
         trainerRemote.stop()
         companionServer.stop()
+        recorder?.uiHidden(this)
         runCatching { unbindService(serviceConn) }
+        if (::wifiPickerView.isInitialized) wifiPickerView.onHidden()
+        formKeyboard?.uninstall()
+        formKeyboard = null
         super.onDestroy()
     }
 
@@ -340,22 +415,35 @@ class HeadUnitActivity : AppCompatActivity() {
         if (hasFocus) hideSystemBars()
     }
 
-    @Suppress("DEPRECATION")
+    @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        when {
-            quickDrawerOpen -> setQuickDrawerOpen(false)
-            showingDjiSheet -> toggleDjiSheet(false)
-            showingPostRideSummary -> showRideScreen()
-            rideView.visibility == View.VISIBLE && ridePage == totalRidePages() - 1 && page4Laps.backToList() -> Unit
-            screensView.visibility == View.VISIBLE && screensView.dismissSheets() -> Unit
-            screensView.visibility == View.VISIBLE && returnToRideAfterEdit -> {
-                returnToRideAfterEdit = false
-                showRideScreen()
+        if (formKeyboard?.isShowing == true) {
+            formKeyboard?.hide()
+            return
+        }
+        // The phone question must be answered, not backed out of into the screen underneath.
+        if (phoneApprovalView.visibility == View.VISIBLE) return
+        if (quickDrawerOpen) {
+            setQuickDrawerOpen(false)
+            return
+        }
+        when (val sc = screen) {
+            is Screen.DjiSheet -> toggleDjiSheet(false)
+            is Screen.PostRideSummary -> keepRiding()
+            is Screen.Wifi -> if (!wifiPickerView.back()) show(sc.returnTo)
+            is Screen.EditFieldsMidRide -> if (!screensView.dismissSheets()) show(Screen.Ride)
+            is Screen.TrainerRemote -> closeTrainerRemote()
+            is Screen.Routes -> if (!routesView.back()) show(sc.returnTo)
+            // Back never leaves a ride in progress: it only steps out of a lap's detail.
+            is Screen.Ride -> if (ridePage == totalRidePages() - 1) page4Laps.backToList()
+            is Screen.Tab -> when {
+                sc.tab == MainTab.SCREENS && screensView.dismissSheets() -> Unit
+                sc.tab == MainTab.ACTIVITIES && activitiesView.backToList() -> Unit
+                sc.tab != MainTab.OVERVIEW -> selectMainTab(MainTab.OVERVIEW)
+                // Overview is the root of the device's launcher: there is nothing behind it.
+                // Passing Back on finished the activity on Android 9-11 and rebuilt it from scratch.
+                else -> Unit
             }
-            activitiesView.visibility == View.VISIBLE && activitiesView.backToList() -> Unit
-            showingTrainerRemote -> closeTrainerRemote()
-            !currentSnap.isRecording && currentMainTab != "overview" -> selectMainTab("overview")
-            else -> super.onBackPressed()
         }
     }
 
@@ -389,8 +477,15 @@ class HeadUnitActivity : AppCompatActivity() {
         }
     }
 
+    /** Opens Form's Wi-Fi picker over the current screen. */
     private fun openWifiSettingsPanel() {
-        WifiController.setWifiEnabled(this, true)
+        val from = screen
+        if (from is Screen.Wifi) return
+        show(Screen.Wifi(returnTo = from))
+    }
+
+    /** Android's own Wi-Fi page: only for a phone that is not a dedicated Form unit. */
+    private fun openStockWifiSettings() {
         val panel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             Intent(Settings.Panel.ACTION_WIFI)
         } else {
@@ -408,7 +503,8 @@ class HeadUnitActivity : AppCompatActivity() {
             perms += Manifest.permission.BLUETOOTH_CONNECT
             perms += Manifest.permission.BLUETOOTH_ADVERTISE
         }
-        ActivityCompat.requestPermissions(this, perms.toTypedArray(), 101)
+        val missing = perms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) ActivityCompat.requestPermissions(this, missing.toTypedArray(), 101)
     }
 
     override fun onRequestPermissionsResult(
@@ -417,7 +513,7 @@ class HeadUnitActivity : AppCompatActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 101) {
+        if (requestCode == 101 && ::companionServer.isInitialized) {
             companionServer.start()
         }
     }
@@ -425,7 +521,7 @@ class HeadUnitActivity : AppCompatActivity() {
     // ── Physical Side-Button Controls ─────────────────────────────────────────
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        if (currentSnap.isRecording || showingTrainerRemote) {
+        if (currentSnap.isRecording || inTrainerSession) {
             if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
                 if (event.repeatCount == 0) volUpHandledLong = false
                 event.startTracking()
@@ -441,7 +537,7 @@ class HeadUnitActivity : AppCompatActivity() {
     }
 
     override fun onKeyLongPress(keyCode: Int, event: KeyEvent): Boolean {
-        if (showingTrainerRemote) {
+        if (inTrainerSession) {
             if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
                 volUpHandledLong = true
                 trainerRemote.lap()
@@ -471,7 +567,7 @@ class HeadUnitActivity : AppCompatActivity() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
-        if (showingTrainerRemote) {
+        if (inTrainerSession) {
             if (keyCode == KeyEvent.KEYCODE_VOLUME_UP && !volUpHandledLong) {
                 trainerRemote.harder()
                 recorder?.audioCues?.intervalCountdown()
@@ -510,7 +606,9 @@ class HeadUnitActivity : AppCompatActivity() {
                 currentSnap.powerSparkline,
                 cachedProfile.ftpWatts,
                 currentSnap.courseTrack,
-                currentSnap.climbPro?.offCourseMeters ?: 0.0
+                currentSnap.offCourseMeters ?: 0.0,
+                powerLive = currentSnap.powerConnected,
+                route = currentSnap.route
             )
         } else if (ridePage == total - 1 && currentSnap.isRecording) {
             page4Laps.update(recorder?.getLiveLapItems().orEmpty(), cachedProfile.ftpWatts)
@@ -547,6 +645,20 @@ class HeadUnitActivity : AppCompatActivity() {
     private fun buildUi() {
         loadOrInitComputerProfiles()
         outerFrame = FrameLayout(this).apply { setBackgroundColor(FormTheme.GROUND) }
+        // On phones with a camera cut-out, Android otherwise letterboxes a fullscreen app with a
+        // pure black band. Draw behind the cut-out so the band takes the screen's own ground,
+        // and pad the content clear of it.
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        outerFrame.setOnApplyWindowInsetsListener { v, insets ->
+            val cutout = insets.displayCutout
+            v.setPadding(
+                cutout?.safeInsetLeft ?: 0, cutout?.safeInsetTop ?: 0,
+                cutout?.safeInsetRight ?: 0, cutout?.safeInsetBottom ?: 0
+            )
+            insets
+        }
 
         mainCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -571,7 +683,7 @@ class HeadUnitActivity : AppCompatActivity() {
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnLongClickListener {
-                if (!currentSnap.isRecording) selectMainTab("sensors")
+                if (!currentSnap.isRecording) selectMainTab(MainTab.SENSORS)
                 true
             }
         }
@@ -660,16 +772,10 @@ class HeadUnitActivity : AppCompatActivity() {
         contentHost.addView(activitiesView)
         contentHost.addView(screensView)
         contentHost.addView(sensorsView)
+        contentHost.addView(routesView)
+        contentHost.addView(wifiPickerView)
         contentHost.addView(trainerView)
         contentHost.addView(djiSheetView)
-
-        rideView.visibility = View.GONE
-        postRideSummaryView.visibility = View.GONE
-        activitiesView.visibility = View.GONE
-        screensView.visibility = View.GONE
-        sensorsView.visibility = View.GONE
-        trainerView.visibility = View.GONE
-        djiSheetView.visibility = View.GONE
 
         mainCol.addView(bottomNavBar)
 
@@ -690,28 +796,40 @@ class HeadUnitActivity : AppCompatActivity() {
         outerFrame.addView(mainCol)
         outerFrame.addView(quickDrawerScrim)
         outerFrame.addView(radarOverlay)
+        phoneApprovalView = PhoneApprovalView(this)
+        outerFrame.addView(phoneApprovalView)
         outerFrame.addView(splashOverlay)
         setContentView(outerFrame)
-        selectMainTab("overview")
+        // Form's own keyboard: the stock one is the only Android surface a rider would otherwise see.
+        formKeyboard = FormKeyboard.install(this, outerFrame, contentHost)
+        show(Screen.Tab(MainTab.OVERVIEW))
+    }
+
+    /** Leaves the finish sheet without saving: the recorder restarts the timer it stopped for the summary. */
+    private fun keepRiding() {
+        recorder?.cancelFinish()
+        show(Screen.Ride)
     }
 
     private fun buildPostRideSummaryView() {
         postRideSummaryView = PostRideSummaryView(
             context = this,
-            onKeepRiding = { showRideScreen() },
+            onKeepRiding = { keepRiding() },
             onSaveRide = { name, subtype, debrief ->
-                showingPostRideSummary = false
                 store.selectedRideType = subtype
                 if (::homeRideTypeCards.isInitialized) homeRideTypeCards.setSelected(subtype)
                 if (::page4Laps.isInitialized) page4Laps.resetSelection()
                 if (liveTrackEnabled) companionServer.sendLiveTrackEvent(JSONObject().put("type", "LIVE_END"))
+                // The route has been ridden. Leaving it chosen would put tomorrow's ride on it
+                // without anyone asking; a discarded false start keeps it.
+                if (currentSnap.route?.id == store.selectedCourseId) store.selectedCourseId = null
                 recorder?.finishAndSaveRide(name, debrief, subtype)
-                refreshHomeWorkout()
-                refreshActivitiesView()
-                selectMainTab("activities")
+                // Land on the list with the new ride on top, not on whichever ride's detail
+                // page happened to be open before this one started.
+                activitiesView.backToList()
+                selectMainTab(MainTab.ACTIVITIES)
             },
             onDiscardRide = {
-                showingPostRideSummary = false
                 if (::page4Laps.isInitialized) page4Laps.resetSelection()
                 if (liveTrackEnabled) companionServer.sendLiveTrackEvent(JSONObject().put("type", "LIVE_END"))
                 recorder?.discardRide()
@@ -748,6 +866,47 @@ class HeadUnitActivity : AppCompatActivity() {
             )
         }
 
+        wifiPickerView = WifiPickerView(
+            this,
+            onClose = { (screen as? Screen.Wifi)?.let { show(it.returnTo) } },
+            onOpenStockSettings = { openStockWifiSettings() }
+        ).apply { visibility = View.GONE }
+        routesView = RoutesView(
+            context = this,
+            onClose = { (screen as? Screen.Routes)?.let { show(it.returnTo) } },
+            onRideRoute = { course ->
+                store.selectedCourseId = course.id
+                if (currentSnap.isRecording) {
+                    recorder?.followCourse(course)
+                    // Straight to the map page, where the route now is.
+                    ridePage = totalRidePages() - 2
+                    show(Screen.Ride)
+                } else {
+                    show(Screen.Tab(MainTab.OVERVIEW))
+                    // The map page: the route is what the rider just asked to see.
+                    startRideAndShow(workout = null, landingPage = totalRidePages() - 2)
+                }
+            },
+            onChooseForLater = { course ->
+                store.selectedCourseId = course.id
+                show(Screen.Tab(MainTab.OVERVIEW))
+            },
+            onClearRoute = {
+                store.selectedCourseId = null
+                if (currentSnap.isRecording) {
+                    recorder?.followCourse(null)
+                    show(Screen.Ride)
+                } else {
+                    show(Screen.Tab(MainTab.OVERVIEW))
+                }
+            }
+        ).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
         screensView = ScreensEditorView(
             context = this,
             onProfilesChanged = { updated, activeIdx ->
@@ -757,10 +916,7 @@ class HeadUnitActivity : AppCompatActivity() {
                 rebuildDynamicRidePages()
                 updateProfileChip()
             },
-            onDoneMidRide = {
-                returnToRideAfterEdit = false
-                showRideScreen()
-            }
+            onDoneMidRide = { show(Screen.Ride) }
         ).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -778,7 +934,7 @@ class HeadUnitActivity : AppCompatActivity() {
                     recorder?.bleSensors?.startScan { devices ->
                         runOnUiThread {
                             lastScannedDevices = devices
-                            if (currentMainTab == "sensors") renderSensorsView()
+                            if (isOnTab(MainTab.SENSORS)) renderSensorsView()
                         }
                     }
                 } else {
@@ -827,8 +983,8 @@ class HeadUnitActivity : AppCompatActivity() {
                     syncStatus = if (enable) "Wi-Fi On" else "Wi-Fi Off"
                     renderStatusBar()
                     renderSensorsView(force = true)
-                    uiHandler.postDelayed({ if (currentMainTab == "sensors") renderSensorsView(force = true) }, 1200L)
-                    uiHandler.postDelayed({ if (currentMainTab == "sensors") renderSensorsView(force = true) }, 3500L)
+                    uiHandler.postDelayed({ if (isOnTab(MainTab.SENSORS)) renderSensorsView(force = true) }, 1200L)
+                    uiHandler.postDelayed({ if (isOnTab(MainTab.SENSORS)) renderSensorsView(force = true) }, 3500L)
                 }
             },
             onOpenWifiNetworks = { openWifiSettingsPanel() }
@@ -874,6 +1030,8 @@ class HeadUnitActivity : AppCompatActivity() {
                 powerConnected = s.powerConnected,
                 hrConnected = s.hrConnected,
                 radarConnected = s.radarConnected,
+                connectedAddresses = recorder?.bleSensors?.connectedAddresses,
+                cadenceConnected = recorder?.bleSensors?.isCadenceConnected,
                 djiState = s.djiState,
                 livePowerWatts = s.power3sWatts ?: s.powerWatts,
                 liveHrBpm = s.heartRateBpm,
@@ -945,18 +1103,15 @@ class HeadUnitActivity : AppCompatActivity() {
             navTabs += NavTabHolder(key, col, pill, icon, lbl)
         }
 
-        addTab("overview", NavIconView.Kind.OVERVIEW, "Overview") { selectMainTab("overview") }
-        addTab("activities", NavIconView.Kind.ACTIVITIES, "Activities") { selectMainTab("activities") }
-        addTab("screens", NavIconView.Kind.SCREENS, "Screens") {
-            returnToRideAfterEdit = false
-            selectMainTab("screens")
-        }
+        addTab("overview", NavIconView.Kind.OVERVIEW, "Overview") { selectMainTab(MainTab.OVERVIEW) }
+        addTab("activities", NavIconView.Kind.ACTIVITIES, "Activities") { selectMainTab(MainTab.ACTIVITIES) }
+        addTab("screens", NavIconView.Kind.SCREENS, "Screens") { selectMainTab(MainTab.SCREENS) }
         addTab("trainer", NavIconView.Kind.TRAINER, "Trainer") {
             val saved = store.loadTrainerLink()
             if (saved != null) openTrainerRemote(saved.first, saved.second, saved.third)
             else openTrainerRemote("https://app.formendurance.com", "", "")
         }
-        addTab("sensors", NavIconView.Kind.SENSORS, "Sensors") { selectMainTab("sensors") }
+        addTab("sensors", NavIconView.Kind.SENSORS, "Sensors") { selectMainTab(MainTab.SENSORS) }
 
         bottomNavBar.addView(hairline)
         bottomNavBar.addView(row)
@@ -976,44 +1131,88 @@ class HeadUnitActivity : AppCompatActivity() {
         }
     }
 
-    private fun selectMainTab(tab: String) {
-        if (currentMainTab == "sensors" && tab != "sensors") {
-            stopSensorsScan()
-        }
-        currentMainTab = tab
-        showingTrainerRemote = false
-        showingDjiSheet = false
-        showingPostRideSummary = false
+    private fun selectMainTab(tab: MainTab) = show(Screen.Tab(tab))
+
+    /**
+     * The one screen transition. Releases what the old screen held, records the new one, and
+     * sets every piece of chrome and every content view from it.
+     */
+    private fun show(next: Screen) {
+        val prev = screen
+        if (prev.keepsTrainerAlive && !next.keepsTrainerAlive) trainerRemote.stop()
+        if (next != Screen.Tab(MainTab.SENSORS)) stopSensorsScan()
+        screen = next
+
         updateKeepScreenOn()
         setQuickDrawerOpen(false)
-        setScreenGround(FormTheme.GROUND)
-        topBar.setPadding(dp(16), 0, dp(16), 0)
-        rideZoneBar.visibility = View.GONE
-        climbBannerText.visibility = View.GONE
-        climbProView.visibility = View.GONE
-        contentHost.setPadding(dp(16), 0, dp(16), 0)
 
-        homeView.visibility = if (tab == "overview") View.VISIBLE else View.GONE
-        activitiesView.visibility = if (tab == "activities") View.VISIBLE else View.GONE
-        screensView.visibility = if (tab == "screens") View.VISIBLE else View.GONE
-        sensorsView.visibility = if (tab == "sensors") View.VISIBLE else View.GONE
-        rideView.visibility = View.GONE
-        postRideSummaryView.visibility = View.GONE
-        trainerView.visibility = View.GONE
-        djiSheetView.visibility = View.GONE
+        val onRide = next is Screen.Ride
+        val tab = (next as? Screen.Tab)?.tab
+        setScreenGround(if (onRide || next is Screen.TrainerRemote) FormTheme.OLED_BLACK else FormTheme.GROUND)
+        // The ride HUD runs edge to edge so its 1dp grid hairlines span the full OLED width.
+        val topPad = if (onRide) dp(12) else dp(16)
+        val sidePad = if (onRide) 0 else dp(16)
+        topBar.setPadding(topPad, 0, topPad, 0)
+        contentHost.setPadding(sidePad, 0, sidePad, 0)
+        rideZoneBar.visibility = visibleIf(onRide)
 
-        val showNav = !(tab == "screens" && returnToRideAfterEdit)
-        bottomNavBar.visibility = if (showNav) View.VISIBLE else View.GONE
-        updateBottomNavHighlight(tab)
+        homeView.visibility = visibleIf(tab == MainTab.OVERVIEW)
+        activitiesView.visibility = visibleIf(tab == MainTab.ACTIVITIES)
+        screensView.visibility = visibleIf(tab == MainTab.SCREENS || next is Screen.EditFieldsMidRide)
+        sensorsView.visibility = visibleIf(tab == MainTab.SENSORS)
+        rideView.visibility = visibleIf(onRide)
+        postRideSummaryView.visibility = visibleIf(next is Screen.PostRideSummary)
+        trainerView.visibility = visibleIf(next is Screen.TrainerRemote)
+        djiSheetView.visibility = visibleIf(next is Screen.DjiSheet)
+        routesView.visibility = visibleIf(next is Screen.Routes)
+        wifiPickerView.visibility = visibleIf(next is Screen.Wifi)
+        if (prev is Screen.Wifi && next !is Screen.Wifi) wifiPickerView.onHidden()
+        if (next is Screen.Wifi && prev !is Screen.Wifi) wifiPickerView.onShown()
+        bottomNavBar.visibility = visibleIf(tab != null)
+        if (tab != null) updateBottomNavHighlight(tab.key)
+
         renderStatusBar()
+        renderAlertBanner(currentSnap)
 
-        when (tab) {
-            "overview" -> refreshHomeWorkout()
-            "activities" -> refreshActivitiesView()
-            "screens" -> bindScreensEditor(midRide = returnToRideAfterEdit)
-            "sensors" -> renderSensorsView(force = true)
+        when (next) {
+            is Screen.Tab -> when (next.tab) {
+                MainTab.OVERVIEW -> refreshHomeWorkout()
+                MainTab.ACTIVITIES -> refreshActivitiesView()
+                MainTab.SCREENS -> bindScreensEditor(midRide = false)
+                MainTab.SENSORS -> renderSensorsView(force = true)
+            }
+            is Screen.Ride -> {
+                updateRidePageVisibility()
+                updateDrawerState()
+                if (currentSnap.isRecording) bindDynamicCells(currentSnap)
+            }
+            is Screen.EditFieldsMidRide -> bindScreensEditor(midRide = true)
+            is Screen.DjiSheet -> updateDjiSheetUi()
+            is Screen.Routes -> bindRoutesView(fromTop = prev !is Screen.Routes)
+            is Screen.PostRideSummary, is Screen.TrainerRemote, is Screen.Wifi -> Unit
         }
     }
+
+    /** Opens the route list over the current screen: Overview before a ride, the HUD during one. */
+    private fun openRoutes() {
+        val from = screen
+        if (from is Screen.Routes) return
+        show(Screen.Routes(returnTo = if (currentSnap.isRecording) Screen.Ride else from))
+    }
+
+    private fun bindRoutesView(fromTop: Boolean) {
+        val riding = currentSnap.isRecording
+        routesView.bind(
+            courses = store.loadCourses(),
+            // During a ride the route that counts is the one being followed, not the stored choice.
+            chosenId = if (riding) currentSnap.route?.id else store.selectedCourseId,
+            mode = if (riding) RoutesView.Mode.RIDING else RoutesView.Mode.BEFORE_RIDE,
+            here = recorder?.currentLatLon(),
+            fromTop = fromTop
+        )
+    }
+
+    private fun visibleIf(shown: Boolean): Int = if (shown) View.VISIBLE else View.GONE
 
     // ── Overview Screen ───────────────────────────────────────────────────────
 
@@ -1059,7 +1258,7 @@ class HeadUnitActivity : AppCompatActivity() {
         val markBtn = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
             background = keyBg(FormTheme.PANEL, FormTheme.LINE, radiusDp = 21)
-            setOnClickListener { selectMainTab("sensors") }
+            setOnClickListener { selectMainTab(MainTab.SENSORS) }
             addView(
                 FormMarkView(this@HeadUnitActivity, FormTheme.INK).apply {
                     layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
@@ -1074,9 +1273,7 @@ class HeadUnitActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(248))
             setOnClickListener {
                 val workout = pickTodaysWorkout()
-                recorder?.startRide(workout, selectedCourse(), store.selectedRideType)
-                ridePage = if (workout != null) 0 else 1
-                showRideScreen()
+                startRideAndShow(workout, landingPage = if (workout != null) 0 else 1)
             }
         }
 
@@ -1086,11 +1283,8 @@ class HeadUnitActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             background = keyBg(FormTheme.PANEL, FormTheme.LINE, radiusDp = 20)
             setPadding(dp(14), dp(14), dp(14), dp(14))
-            setOnClickListener {
-                recorder?.startRide(null, selectedCourse(), store.selectedRideType)
-                ridePage = 1 // Land directly on the rider's primary Custom Data Screen
-                showRideScreen()
-            }
+            // Lands directly on the rider's primary custom data screen.
+            setOnClickListener { startRideAndShow(workout = null, landingPage = 1) }
         }
         val freeIcon = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
@@ -1106,16 +1300,16 @@ class HeadUnitActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setPadding(dp(12), 0, dp(10), 0)
         }
-        freeTextCol.addView(
-            TextView(this).apply {
-                text = "Free ride"
-                setTextColor(FormTheme.INK)
-                textSize = 15.5f
-                letterSpacing = -0.01f
-                typeface = FormTheme.fontSemiBold
-                maxLines = 1
-            }
-        )
+        freeRideTitleText = TextView(this).apply {
+            text = "Free ride"
+            setTextColor(FormTheme.INK)
+            textSize = 15.5f
+            letterSpacing = -0.01f
+            typeface = FormTheme.fontSemiBold
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        freeTextCol.addView(freeRideTitleText)
         freeRideSubtitleText = TextView(this).apply {
             text = "GPS · Radar · ClimbPro"
             setTextColor(FormTheme.MUTED)
@@ -1145,7 +1339,7 @@ class HeadUnitActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         routesChipText = TextView(this).apply {
-            text = "Routes · 0"
+            text = "Routes"
             setTextColor(FormTheme.MUTED)
             textSize = 12f
             typeface = FormTheme.fontMedium
@@ -1154,13 +1348,7 @@ class HeadUnitActivity : AppCompatActivity() {
             ellipsize = TextUtils.TruncateAt.END
             background = keyBg(FormTheme.PANEL, FormTheme.LINE, radiusDp = 999)
             setPadding(dp(14), dp(10), dp(14), dp(10))
-            setOnClickListener {
-                val courses = store.loadCourses()
-                if (courses.isNotEmpty()) {
-                    selectedCourseIndex = if (selectedCourseIndex >= courses.lastIndex) -1 else selectedCourseIndex + 1
-                    updateCourseButtonLabel()
-                }
-            }
+            setOnClickListener { openRoutes() }
         }
         profileChipText = TextView(this).apply {
             text = "Screens · ${activeComputerProfile().name}"
@@ -1179,13 +1367,11 @@ class HeadUnitActivity : AppCompatActivity() {
                     rebuildDynamicRidePages()
                     updateProfileChip()
                 } else {
-                    returnToRideAfterEdit = false
-                    selectMainTab("screens")
+                    selectMainTab(MainTab.SCREENS)
                 }
             }
             setOnLongClickListener {
-                returnToRideAfterEdit = false
-                selectMainTab("screens")
+                selectMainTab(MainTab.SCREENS)
                 true
             }
         }
@@ -1198,7 +1384,7 @@ class HeadUnitActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             background = keyBg(FormTheme.PANEL, FormTheme.LINE, radiusDp = 20)
             setPadding(dp(18), dp(16), dp(18), dp(18))
-            setOnClickListener { selectMainTab("activities") }
+            setOnClickListener { selectMainTab(MainTab.ACTIVITIES) }
         }
         val weekTop = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1820,8 +2006,7 @@ class HeadUnitActivity : AppCompatActivity() {
             setQuickDrawerOpen(false)
             val pages = activeComputerProfile().pages
             editingPageIndex = (ridePage - 1).coerceIn(0, pages.lastIndex.coerceAtLeast(0))
-            returnToRideAfterEdit = true
-            selectMainTab("screens")
+            show(Screen.EditFieldsMidRide)
         }
         row1.addView(drawerBellBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
         row1.addView(spacer(dp(8)))
@@ -1845,8 +2030,19 @@ class HeadUnitActivity : AppCompatActivity() {
         row2.addView(spacer(dp(8)))
         row2.addView(drawerDjiBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
         sheet.addView(row2)
+        sheet.addView(spacer(dp(8)))
 
-        // Row 3: Discard Ride (only visible when Paused, 2-tap gloved confirmation)
+        // Row 3: Route. Load one, switch, or stop following, without ending the ride.
+        drawerRouteBtn = makeDrawerTile("Route", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
+            setQuickDrawerOpen(false)
+            openRoutes()
+        }
+        sheet.addView(
+            drawerRouteBtn,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(52))
+        )
+
+        // Row 4: Discard Ride (only visible when Paused, 2-tap gloved confirmation)
         drawerDiscardBtn = makeSteelButton(
             "Discard ride",
             FormTheme.DANGER_BG,
@@ -1854,12 +2050,12 @@ class HeadUnitActivity : AppCompatActivity() {
             FormTheme.DANGER_BORDER,
             radiusDp = 12
         ) {
-            if (!armedDiscardRide) {
-                armedDiscardRide = true
+            val open = drawer as? Drawer.Open
+            if (open != null && !open.discardArmed) {
+                drawer = open.copy(discardArmed = true)
                 drawerDiscardBtn.text = "Tap again to discard"
                 resetDrawerAutoDismiss()
-            } else {
-                armedDiscardRide = false
+            } else if (open != null) {
                 setQuickDrawerOpen(false)
                 if (liveTrackEnabled) companionServer.sendLiveTrackEvent(JSONObject().put("type", "LIVE_END"))
                 recorder?.discardRide()
@@ -1884,8 +2080,8 @@ class HeadUnitActivity : AppCompatActivity() {
     }
 
     private fun setQuickDrawerOpen(open: Boolean) {
-        quickDrawerOpen = open
-        armedDiscardRide = false
+        // Opening always starts un-armed, so a half-confirmed discard never survives a close.
+        drawer = if (open) Drawer.Open() else Drawer.Closed
         uiHandler.removeCallbacks(autoDismissDrawerRunnable)
         if (!::quickDrawerScrim.isInitialized) return
         if (open) {
@@ -1944,6 +2140,19 @@ class HeadUnitActivity : AppCompatActivity() {
             }
         }
 
+        val route = s.route
+        if (route == null) {
+            drawerRouteBtn.text = "Route · Follow one"
+            drawerRouteBtn.setTextColor(FormTheme.INK)
+        } else {
+            drawerRouteBtn.text = if (route.finished) {
+                "Route · ${route.name} · complete"
+            } else {
+                String.format(Locale.US, "Route · %s · %.1f km to go", route.name, route.remainingM / 1000.0)
+            }
+            drawerRouteBtn.setTextColor(FormTheme.SUCCESS_TEXT)
+        }
+
         drawerDiscardBtn.visibility = if (s.isPaused) View.VISIBLE else View.GONE
 
         // Update subtle indicator dot on More button
@@ -1992,8 +2201,8 @@ class HeadUnitActivity : AppCompatActivity() {
         }
         djiRecBigBtn = makeSteelButton("Start recording", FormTheme.WHITE, FormTheme.BLACK, FormTheme.WHITE, radiusDp = 28) {
             if (!currentSnap.djiState.connected) {
-                toggleDjiSheet(false)
-                selectMainTab("sensors")
+                // Pairing happens in Sensors, which is not reachable in the middle of a ride.
+                if (currentSnap.isRecording) toggleDjiSheet(false) else selectMainTab(MainTab.SENSORS)
             } else {
                 recorder?.toggleDjiRecording()
                 toggleDjiSheet(false)
@@ -2062,7 +2271,7 @@ class HeadUnitActivity : AppCompatActivity() {
     }
 
     private fun updateDjiSheetUi() {
-        if (!::djiSheetStatus.isInitialized || !showingDjiSheet) return
+        if (!::djiSheetStatus.isInitialized || screen !is Screen.DjiSheet) return
         val dji = currentSnap.djiState
         if (!dji.connected) {
             djiSheetStatus.text = dji.statusText ?: "Not connected"
@@ -2075,29 +2284,12 @@ class HeadUnitActivity : AppCompatActivity() {
         djiRecBigBtn.text = if (dji.recording) "Stop recording (${formatSec(dji.recordingSec)})" else "Start recording"
     }
 
-    private fun toggleDjiSheet(show: Boolean) {
-        showingDjiSheet = show
-        if (show) {
-            updateDjiSheetUi()
-            setScreenGround(FormTheme.GROUND)
-            topBar.setPadding(dp(16), 0, dp(16), 0)
-            contentHost.setPadding(dp(16), 0, dp(16), 0)
-            rideZoneBar.visibility = View.GONE
-            bottomNavBar.visibility = View.GONE
-            homeView.visibility = View.GONE
-            rideView.visibility = View.GONE
-            activitiesView.visibility = View.GONE
-            screensView.visibility = View.GONE
-            sensorsView.visibility = View.GONE
-            trainerView.visibility = View.GONE
-            djiSheetView.visibility = View.VISIBLE
-        } else {
-            djiSheetView.visibility = View.GONE
-            if (currentSnap.isRecording) {
-                showRideScreen()
-            } else {
-                selectMainTab(currentMainTab)
-            }
+    private fun toggleDjiSheet(open: Boolean) {
+        val current = screen
+        if (open) {
+            if (current !is Screen.DjiSheet) show(Screen.DjiSheet(returnTo = current))
+        } else if (current is Screen.DjiSheet) {
+            show(current.returnTo)
         }
     }
 
@@ -2178,21 +2370,10 @@ class HeadUnitActivity : AppCompatActivity() {
     }
 
     private fun openTrainerRemote(origin: String, code: String, secret: String) {
-        stopSensorsScan()
-        showingTrainerRemote = true
-        updateKeepScreenOn()
-        setScreenGround(FormTheme.OLED_BLACK)
-        topBar.setPadding(dp(16), 0, dp(16), 0)
-        contentHost.setPadding(dp(16), 0, dp(16), 0)
-        rideZoneBar.visibility = View.GONE
-        homeView.visibility = View.GONE
-        activitiesView.visibility = View.GONE
-        screensView.visibility = View.GONE
-        sensorsView.visibility = View.GONE
-        rideView.visibility = View.GONE
-        djiSheetView.visibility = View.GONE
-        bottomNavBar.visibility = View.GONE
-        trainerView.visibility = View.VISIBLE
+        // A trainer hand-off can arrive from the phone at any moment. It must not pull the
+        // rider off a ride that is being recorded.
+        if (currentSnap.isRecording) return
+        show(Screen.TrainerRemote)
         if (code.isNotEmpty() && secret.isNotEmpty()) {
             trainerStatusText.text = "TRAINER · Connecting ($code)…"
             trainerRemote.start(origin, code, secret)
@@ -2201,13 +2382,7 @@ class HeadUnitActivity : AppCompatActivity() {
         }
     }
 
-    private fun closeTrainerRemote() {
-        showingTrainerRemote = false
-        updateKeepScreenOn()
-        trainerRemote.stop()
-        trainerView.visibility = View.GONE
-        showHomeScreen()
-    }
+    private fun closeTrainerRemote() = showHomeScreen()
 
     private fun renderTrainerSnapshot(s: TrainerRemoteSnapshot) {
         lastTrainerSnap = s
@@ -2217,7 +2392,7 @@ class HeadUnitActivity : AppCompatActivity() {
         trainerStatusText.text = "TRAINER $conn · $title · ${formatSec(s.elapsedSec)}"
         val tMin = s.targetWatts?.let { it - 10 }
         val tMax = s.targetWatts?.let { it + 10 }
-        trainerGauge.update(s.powerWatts, profile.ftpWatts, tMin, tMax, s.powerWatts?.let { it / 72.0 })
+        trainerGauge.update(s.powerWatts, profile.ftpWatts, tMin, tMax, s.powerWatts?.let { p -> cachedProfile.weightKg?.let { kg -> p / kg } })
         trainerMetricsText.text = String.format(
             Locale.US,
             "%s bpm  ·  %s rpm  ·  %.1f km/h  ·  %+.1f%%",
@@ -2238,20 +2413,29 @@ class HeadUnitActivity : AppCompatActivity() {
         return list.firstOrNull { it.date == todayStr } ?: list.first()
     }
 
-    private fun selectedCourse(): com.formendurance.headunit.model.SyncedCourse? =
-        store.loadCourses().getOrNull(selectedCourseIndex)
+    /** The route chosen for the next ride. Null when none is, or when a sync has removed it. */
+    private fun selectedCourse(): com.formendurance.headunit.model.SyncedCourse? {
+        val id = store.selectedCourseId ?: return null
+        return store.loadCourses().firstOrNull { it.id == id }
+    }
 
     private fun updateCourseButtonLabel() {
-        val c = selectedCourse()
-        val count = store.loadCourses().size
+        val courses = store.loadCourses()
+        val c = store.selectedCourseId?.let { id -> courses.firstOrNull { it.id == id } }
         if (c == null) {
-            routesChipText.text = "Routes · $count"
-            routesChipText.setTextColor(FormTheme.MUTED)
+            routesChipText.text = when (courses.size) {
+                0 -> "Routes · None yet"
+                else -> "Routes · Choose from ${courses.size}"
+            }
+            routesChipText.setTextColor(if (courses.isEmpty()) FormTheme.MUTED else FormTheme.INK)
+            freeRideTitleText.text = "Free ride"
             freeRideSubtitleText.text = "GPS · Radar · ClimbPro"
         } else {
             routesChipText.text = "Route · ${c.name}"
             routesChipText.setTextColor(FormTheme.ACCENT)
-            freeRideSubtitleText.text = "Route: ${c.name} (${String.format(Locale.US, "%.0f", c.distanceKm)} km)"
+            // Start now says what it will follow, in the place the rider is about to press.
+            freeRideTitleText.text = c.name
+            freeRideSubtitleText.text = String.format(Locale.US, "Route · %.1f km · tap Routes to change", c.distanceKm)
         }
         updateProfileChip()
     }
@@ -2311,73 +2495,31 @@ class HeadUnitActivity : AppCompatActivity() {
     }
 
     private fun setScreenGround(color: Int) {
+        // The window itself too: it is what shows behind a camera cut-out, and until now it
+        // stayed on the launch frame's colour whatever screen was up.
+        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(color))
         outerFrame.setBackgroundColor(color)
         mainCol.setBackgroundColor(color)
     }
 
-    private fun showRideScreen() {
-        stopSensorsScan()
-        showingTrainerRemote = false
-        showingDjiSheet = false
-        showingPostRideSummary = false
-        updateKeepScreenOn()
-        setQuickDrawerOpen(false)
-        setScreenGround(FormTheme.OLED_BLACK)
-        topBar.setPadding(dp(12), 0, dp(12), 0)
-        // Edge-to-edge 0dp horizontal padding on rideView so 1dp grid hairlines span full OLED width!
-        contentHost.setPadding(0, 0, 0, 0)
-        rideZoneBar.visibility = View.VISIBLE
-
-        homeView.visibility = View.GONE
-        postRideSummaryView.visibility = View.GONE
-        activitiesView.visibility = View.GONE
-        screensView.visibility = View.GONE
-        sensorsView.visibility = View.GONE
-        trainerView.visibility = View.GONE
-        djiSheetView.visibility = View.GONE
-        bottomNavBar.visibility = View.GONE
-        rideView.visibility = View.VISIBLE
-
-        updateRidePageVisibility()
-        renderStatusBar()
-        updateDrawerState()
-        if (currentSnap.isRecording) bindDynamicCells(currentSnap)
+    /** Starts a ride and opens the HUD. Does nothing until the recorder service is bound. */
+    private fun startRideAndShow(workout: SyncedWorkout?, landingPage: Int) {
+        val rec = recorder ?: return
+        // If a ride is somehow already running, go back to it; never start over the top of it.
+        if (!currentSnap.isRecording) {
+            ridePage = landingPage
+            rec.startRide(workout, selectedCourse(), store.selectedRideType)
+        }
+        show(Screen.Ride)
     }
 
     private fun showPostRideSummary() {
         val preview = recorder?.buildFinishPreview() ?: return
-        stopSensorsScan()
-        showingTrainerRemote = false
-        showingDjiSheet = false
-        showingPostRideSummary = true
-        updateKeepScreenOn()
-        setQuickDrawerOpen(false)
-        setScreenGround(FormTheme.GROUND)
-        topBar.setPadding(dp(16), 0, dp(16), 0)
-        contentHost.setPadding(dp(16), 0, dp(16), 0)
-        rideZoneBar.visibility = View.GONE
-        climbBannerText.visibility = View.GONE
-        climbProView.visibility = View.GONE
-
-        homeView.visibility = View.GONE
-        rideView.visibility = View.GONE
-        activitiesView.visibility = View.GONE
-        screensView.visibility = View.GONE
-        sensorsView.visibility = View.GONE
-        trainerView.visibility = View.GONE
-        djiSheetView.visibility = View.GONE
-        bottomNavBar.visibility = View.GONE
-
         postRideSummaryView.bind(preview)
-        postRideSummaryView.visibility = View.VISIBLE
-        renderStatusBar()
+        show(Screen.PostRideSummary)
     }
 
-    private fun showHomeScreen() {
-        returnToRideAfterEdit = false
-        updateKeepScreenOn()
-        selectMainTab("overview")
-    }
+    private fun showHomeScreen() = selectMainTab(MainTab.OVERVIEW)
 
     private fun updateRidePageVisibility() {
         val total = totalRidePages().coerceAtLeast(1)
@@ -2404,7 +2546,7 @@ class HeadUnitActivity : AppCompatActivity() {
         val radTag = if (s.radarConnected) "RDR" else null
         val tokens = listOfNotNull(gpsTag, pwrTag, hrTag, radTag, "${s.batteryPercent}%").joinToString(" · ")
 
-        if (s.isRecording && rideView.visibility == View.VISIBLE) {
+        if (s.isRecording && screen is Screen.Ride) {
             when {
                 s.isPaused -> {
                     topBarLeftText.text = "PAUSED"
@@ -2449,42 +2591,33 @@ class HeadUnitActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderSnapshot(s: LiveRideSnapshot) {
-        val wasRecording = currentSnap.isRecording
-        currentSnap = s
-        if (wasRecording != s.isRecording) updateKeepScreenOn()
-        renderStatusBar()
-        radarOverlay.update(s.radarTargets)
+    /**
+     * Priority alert banner: Crash SOS > Turn-by-Turn > Eat/Drink Fuel > Live Climb.
+     * A crash alert shows on every screen. The rest belong to the ride HUD only, so they no
+     * longer pop up over the finish sheet, the camera remote or the fields editor.
+     */
+    private fun renderAlertBanner(s: LiveRideSnapshot) {
+        if (!::climbBannerText.isInitialized) return
+        val onRide = screen is Screen.Ride && s.isRecording
+        climbProView.update(if (onRide) s.climbPro else null)
 
-        if (currentMainTab == "sensors" && sensorsView.visibility == View.VISIBLE) {
-            renderSensorsView()
-        }
-        if (showingDjiSheet) updateDjiSheetUi()
-        if (quickDrawerOpen) updateDrawerState()
-        if (!s.isRecording) return
-
-        val profile = cachedProfile
-
-        // 3dp Restrained Semantic Power Zone Bar
-        val pwr = s.power3sWatts ?: s.powerWatts
-        val wp = s.workoutProgress
-        val cur = wp?.current
-        rideZoneBar.setBackgroundColor(zoneBarColor(pwr, profile.ftpWatts, cur?.targetMinWatts, cur?.targetMaxWatts))
-
-        // Priority alert banner: Crash SOS > Turn-by-Turn > Eat/Drink Fuel > Live Climb Banner
-        climbProView.update(s.climbPro)
+        val crash = s.crash
         when {
-            s.crashDetected -> {
-                climbBannerText.visibility = View.VISIBLE
+            crash !is CrashAlert.None -> {
                 val who = cachedProfile.emergencyContactName ?: "EMERGENCY CONTACT"
-                climbBannerText.text = if (s.crashSosDispatched) {
-                    "SOS SENT TO $who · TAP TO DISMISS"
-                } else {
-                    "CRASH · CALLING $who IN ${s.crashCountdownSec}s · TAP CANCEL"
+                climbBannerText.visibility = View.VISIBLE
+                climbBannerText.text = when (crash) {
+                    is CrashAlert.Countdown -> "CRASH · CALLING $who IN ${crash.secondsLeft}s · TAP CANCEL"
+                    is CrashAlert.SosWaitingForPhone -> "SOS NOT SENT · NO PHONE LINKED · RETRYING · TAP TO STOP"
+                    is CrashAlert.SosSent -> "SOS SENT TO $who · TAP TO DISMISS"
+                    is CrashAlert.None -> ""
                 }
                 climbBannerText.setTextColor(FormTheme.WHITE)
                 climbBannerText.background = keyBg(FormTheme.ALERT_RED, FormTheme.ALERT_RED)
                 climbBannerText.setOnClickListener { recorder?.dismissAlerts() }
+            }
+            !onRide -> {
+                climbBannerText.visibility = View.GONE
             }
             s.upcomingTurnText != null -> {
                 climbBannerText.visibility = View.VISIBLE
@@ -2512,6 +2645,37 @@ class HeadUnitActivity : AppCompatActivity() {
                 climbBannerText.visibility = View.GONE
             }
         }
+    }
+
+    private fun renderSnapshot(s: LiveRideSnapshot) {
+        val wasRecording = currentSnap.isRecording
+        currentSnap = s
+        if (wasRecording != s.isRecording) updateKeepScreenOn()
+        // A ride is running but the shell is showing: the activity was rebuilt under a live
+        // recording. Go back to the HUD rather than offer "Start" on top of it.
+        if (s.isRecording && !wasRecording && (screen is Screen.Tab || screen is Screen.Routes || screen is Screen.Wifi)) show(Screen.Ride)
+        // The ride ended somewhere other than this screen's own buttons (for example the
+        // service restarted and saved it as a recovered ride): leave the dead HUD.
+        if (!s.isRecording && wasRecording &&
+            (screen is Screen.Ride || screen is Screen.EditFieldsMidRide || screen is Screen.PostRideSummary ||
+                screen is Screen.Routes)
+        ) show(Screen.Tab(MainTab.OVERVIEW))
+        renderStatusBar()
+        radarOverlay.update(s.radarTargets, linked = s.radarConnected, riding = s.isRecording)
+        renderAlertBanner(s)
+
+        if (isOnTab(MainTab.SENSORS)) renderSensorsView()
+        if (screen is Screen.DjiSheet) updateDjiSheetUi()
+        if (quickDrawerOpen) updateDrawerState()
+        if (!s.isRecording) return
+
+        val profile = cachedProfile
+
+        // 3dp Restrained Semantic Power Zone Bar
+        val pwr = s.power3sWatts ?: s.powerWatts
+        val wp = s.workoutProgress
+        val cur = wp?.current
+        rideZoneBar.setBackgroundColor(zoneBarColor(pwr, profile.ftpWatts, cur?.targetMinWatts, cur?.targetMaxWatts))
 
         // Page 0: Arc Gauge + Workout
         stepLabelText.text = cur?.label ?: if (s.autoPaused) "AUTO-PAUSED" else "FREE RIDE"
@@ -2546,7 +2710,9 @@ class HeadUnitActivity : AppCompatActivity() {
                 s.powerSparkline,
                 profile.ftpWatts,
                 s.courseTrack,
-                s.climbPro?.offCourseMeters ?: 0.0
+                s.offCourseMeters ?: 0.0,
+                powerLive = s.powerConnected,
+                route = s.route
             )
         } else if (ridePage == totalPages - 1) {
             page4Laps.update(recorder?.getLiveLapItems().orEmpty(), profile.ftpWatts)
@@ -2615,9 +2781,15 @@ class HeadUnitActivity : AppCompatActivity() {
                 is DynamicCellBinding.LiveGraph -> {
                     when (binding.kind) {
                         LiveMetricGraphView.MetricKind.POWER ->
-                            binding.graphView.update(s.powerSparkline, s.power3sWatts ?: s.powerWatts, LiveMetricGraphView.MetricKind.POWER)
+                            binding.graphView.update(
+                                s.powerSparkline, s.power3sWatts ?: s.powerWatts,
+                                LiveMetricGraphView.MetricKind.POWER, sensorConnected = s.powerConnected
+                            )
                         LiveMetricGraphView.MetricKind.HR ->
-                            binding.graphView.update(s.hrSparkline, s.heartRateBpm, LiveMetricGraphView.MetricKind.HR)
+                            binding.graphView.update(
+                                s.hrSparkline, s.heartRateBpm,
+                                LiveMetricGraphView.MetricKind.HR, sensorConnected = s.hrConnected
+                            )
                         LiveMetricGraphView.MetricKind.ELEVATION ->
                             binding.graphView.update(s.elevationSparkline, s.altitudeM?.toFloat(), LiveMetricGraphView.MetricKind.ELEVATION)
                     }

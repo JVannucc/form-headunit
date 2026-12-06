@@ -31,15 +31,19 @@ class FuelReminderEngine(
         activeAlert = null
     }
 
+    /**
+     * The alert to show right now, hidden again 12 s after it appeared. Called every second
+     * whether or not the ride is moving, so an alert raised just before a stop does not sit on
+     * screen for the whole stop.
+     */
+    fun currentAlert(): FuelAlert? {
+        val cur = activeAlert ?: return null
+        if (System.currentTimeMillis() - cur.triggeredAtMs > 12_000L) activeAlert = null
+        return activeAlert
+    }
+
     fun tick(movingSec: Int, workKj: Int): FuelAlert? {
-        val cur = activeAlert
-        if (cur != null) {
-            // Auto-hide after 12 seconds if rider doesn't tap it
-            if (System.currentTimeMillis() - cur.triggeredAtMs > 12_000L) {
-                activeAlert = null
-            }
-            return activeAlert
-        }
+        currentAlert()?.let { return it }
 
         if (movingSec >= eatIntervalSec && (movingSec - lastEatSec >= eatIntervalSec || (workKj - lastEatKj >= eatIntervalKj && movingSec - lastEatSec >= 900))) {
             lastEatSec = movingSec

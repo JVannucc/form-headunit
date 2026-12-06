@@ -27,6 +27,7 @@ class PowerArcGaugeView(context: Context) : View(context) {
     private var wPerKg: Double? = null
 
     private val arcRect = RectF()
+    private val density = context.resources.displayMetrics.density
 
     private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = FormTheme.BAR_TRACK
@@ -45,7 +46,7 @@ class PowerArcGaugeView(context: Context) : View(context) {
     }
     private val needlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = FormTheme.INK
-        strokeWidth = 4f
+        strokeWidth = 1.5f * density
         strokeCap = Paint.Cap.BUTT
     }
     private val powerTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -80,9 +81,10 @@ class PowerArcGaugeView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        val strokeW = (min(w, h) * 0.085f).coerceIn(14f, 28f)
+        // Every clamp below is in dp, so the gauge keeps its proportions on any screen density.
+        val strokeW = (min(w, h) * 0.085f).coerceIn(6f * density, 14f * density)
         trackPaint.strokeWidth = strokeW
-        targetBandPaint.strokeWidth = strokeW + 6f
+        targetBandPaint.strokeWidth = strokeW + 2f * density
         valueArcPaint.strokeWidth = strokeW
 
         val radius = min(w * 0.44f, h * 0.80f) - strokeW
@@ -98,10 +100,17 @@ class PowerArcGaugeView(context: Context) : View(context) {
         canvas.drawArc(arcRect, startAngle, sweepTotal, false, trackPaint)
 
         // Draw target interval zone band
-        if (targetMin != null && targetMax != null) {
-            val a1 = startAngle + (targetMin!! / maxScale).coerceIn(0f, 1f) * sweepTotal
-            val a2 = startAngle + (targetMax!! / maxScale).coerceIn(0f, 1f) * sweepTotal
-            canvas.drawArc(arcRect, a1, (a2 - a1).coerceAtLeast(6f), false, targetBandPaint)
+        // A reversed min/max has no band. The 6-degree minimum is kept inside the track, so a
+        // target at the top of the scale is pulled back instead of drawn past the end.
+        val bandMin = targetMin
+        val bandMax = targetMax
+        if (bandMin != null && bandMax != null && bandMin <= bandMax) {
+            val trackEnd = startAngle + sweepTotal
+            val minBand = 6f
+            val a1 = (startAngle + (bandMin / maxScale).coerceIn(0f, 1f) * sweepTotal)
+                .coerceAtMost(trackEnd - minBand)
+            val a2 = startAngle + (bandMax / maxScale).coerceIn(0f, 1f) * sweepTotal
+            canvas.drawArc(arcRect, a1, (a2 - a1).coerceIn(minBand, trackEnd - a1), false, targetBandPaint)
         }
 
         // Draw live power sweep & needle only when positive power is active
@@ -126,14 +135,25 @@ class PowerArcGaugeView(context: Context) : View(context) {
         // Giant center power readout
         powerTextPaint.typeface = FormTheme.fontSemiBold
         subTextPaint.typeface = FormTheme.fontBold
-        powerTextPaint.textSize = (radius * 0.56f).coerceIn(48f, 118f)
-        canvas.drawText(livePower?.toString() ?: "—", cx, cy - radius * 0.14f, powerTextPaint)
+        // Both lines must sit inside the arc, so each is shrunk to the inner chord if it is too wide.
+        val innerWidth = ((radius - strokeW) * 1.7f).coerceAtLeast(1f)
+        val powerStr = livePower?.toString() ?: "—"
+        powerTextPaint.textSize = (radius * 0.56f).coerceIn(34f * density, 110f * density)
+        fitTextWidth(powerTextPaint, powerStr, innerWidth)
+        canvas.drawText(powerStr, cx, cy - radius * 0.14f, powerTextPaint)
 
         // Zone + W/kg subtitle
-        subTextPaint.textSize = (radius * 0.15f).coerceIn(16f, 26f)
+        subTextPaint.textSize = (radius * 0.15f).coerceIn(11f * density, 20f * density)
         subTextPaint.color = zoneColor
         val wkgStr = wPerKg?.let { String.format(Locale.US, " · %.2f W/kg", it) } ?: ""
-        canvas.drawText("${zoneLabel(livePower)}$wkgStr", cx, cy + radius * 0.08f, subTextPaint)
+        val subStr = "${zoneLabel(livePower)}$wkgStr"
+        fitTextWidth(subTextPaint, subStr, innerWidth)
+        canvas.drawText(subStr, cx, cy + radius * 0.08f, subTextPaint)
+    }
+
+    private fun fitTextWidth(paint: Paint, text: String, maxWidth: Float) {
+        val measured = paint.measureText(text)
+        if (measured > maxWidth && measured > 0f) paint.textSize = paint.textSize * (maxWidth / measured)
     }
 
     private fun resolveColor(power: Int?): Int {

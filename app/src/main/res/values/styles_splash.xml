@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Before Android 12 the launch frame is simply the window background (ground + mark). -->
+    <style name="Theme.FormHeadUnit.Splash" parent="Theme.FormHeadUnit" />
+</resources>

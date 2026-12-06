@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Form panel surface: radius lg (20dp) with the 1dp hairline, as FormTheme.surfaceDrawable draws it. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/form_panel" />
+    <stroke android:width="1dp" android:color="@color/form_line" />
+    <corners android:radius="20dp" />
+</shape>

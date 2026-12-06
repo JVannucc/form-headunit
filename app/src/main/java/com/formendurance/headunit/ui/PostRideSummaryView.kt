@@ -1,12 +1,12 @@
 package com.formendurance.headunit.ui
 
 import android.content.Context
-import android.graphics.Color
 import android.text.InputFilter
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -36,14 +36,39 @@ class PostRideSummaryView(
     private val onDiscardRide: () -> Unit
 ) : FrameLayout(context) {
 
+    private val scroll: ScrollView
     private val body: LinearLayout
     private var nameInput: EditText? = null
+    private var typeCards: RideTypeCardsView? = null
     private var debriefPanel: DebriefEditorPanel? = null
+    private var discardTrigger: View? = null
+    private var discardConfirmBox: View? = null
+
+    /** The ride the views were last built for; null once it has been saved or discarded. */
+    private var boundSummary: PendingRideSummary? = null
+
+    /**
+     * What the rider has entered for a ride that is not saved yet. "Keep riding" and the next
+     * [bind] for the same ride (same start time) carry it over instead of starting blank.
+     * [name] is null while the rider has left the suggested name alone.
+     */
+    private data class Draft(
+        val rideStartMs: Long,
+        val name: String?,
+        val subtype: String,
+        val debrief: RideDebrief
+    )
+    private var draft: Draft? = null
+
+    /** Inline two-step discard. [setDiscardStep] is the only place this changes. */
+    private enum class DiscardStep { IDLE, CONFIRMING }
+    private var discardStep = DiscardStep.IDLE
 
     init {
         setBackgroundColor(FormTheme.GROUND)
-        val scroll = ScrollView(context).apply {
+        scroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
+            FormTheme.noOverscroll(this)
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         }
         body = LinearLayout(context).apply {
@@ -55,7 +80,14 @@ class PostRideSummaryView(
     }
 
     fun bind(summary: PendingRideSummary) {
+        // Keep whatever the rider already entered for this same ride before the views are rebuilt.
+        captureDraft()
+        val carried = draft?.takeIf { it.rideStartMs == summary.startedAtMs }
+        draft = carried
+        boundSummary = summary
+
         body.removeAllViews()
+        scroll.scrollTo(0, 0)
         val totals = summary.totals
         val movingS = totals.movingSec.roundToInt()
         val elapsedS = totals.elapsedSec.roundToInt()
@@ -69,7 +101,12 @@ class PostRideSummaryView(
             minimumHeight = dp(44)
             isClickable = true
             isFocusable = true
-            setOnClickListener { onKeepRiding() }
+            background = FormTheme.pressable(context, null, 8f)
+            setOnClickListener {
+                captureDraft()
+                hideKeyboard()
+                onKeepRiding()
+            }
         }
         backRow.addView(
             TextView(context).apply {
@@ -194,7 +231,7 @@ class PostRideSummaryView(
             }
         )
         val editName = EditText(context).apply {
-            setText(summary.defaultName)
+            setText(carried?.name ?: summary.defaultName)
             hint = summary.defaultName
             setHintTextColor(FormTheme.DIM)
             setTextColor(FormTheme.INK)
@@ -205,6 +242,7 @@ class PostRideSummaryView(
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
             filters = arrayOf(InputFilter.LengthFilter(120))
+            FormTheme.styleInput(this)
         }
         nameInput = editName
         body.addView(editName, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
@@ -213,14 +251,16 @@ class PostRideSummaryView(
 
         // 5b. Ride type selector (Road / Gravel / Mountain / Time trial / Indoor)
         val typeCards = RideTypeCardsView(context).apply {
-            setSelected(summary.subtype)
+            setSelected(carried?.subtype ?: summary.subtype)
         }
+        this.typeCards = typeCards
         body.addView(typeCards)
 
         body.addView(spacer(dp(14)))
 
         // 6. How did it feel? (Effort 1–10 + Outcome + Discomfort + Note)
         val panel = DebriefEditorPanel(context)
+        if (carried != null) panel.setDebrief(carried.debrief)
         debriefPanel = panel
         body.addView(panel)
 
@@ -246,12 +286,16 @@ class PostRideSummaryView(
             textSize = 16.5f
             typeface = FormTheme.fontBold
             setTextColor(FormTheme.BLACK)
-            background = FormTheme.surfaceDrawable(context, FormTheme.WHITE, FormTheme.WHITE, 14f, 0f)
+            background = FormTheme.pressableSurface(context, FormTheme.WHITE, FormTheme.WHITE, 14f, 0f)
             minHeight = dp(56)
             minimumHeight = dp(56)
             setOnClickListener {
                 val chosenName = editName.text?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: summary.defaultName
-                onSaveRide(chosenName, typeCards.getSelected().key, panel.readDebrief())
+                val chosenType = typeCards.getSelected().key
+                val debrief = panel.readDebrief()
+                hideKeyboard()
+                forgetRide()
+                onSaveRide(chosenName, chosenType, debrief)
             }
         }
         body.addView(saveBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(56)))
@@ -266,7 +310,7 @@ class PostRideSummaryView(
             textSize = 14.5f
             typeface = FormTheme.fontSemiBold
             setTextColor(FormTheme.DANGER_TEXT)
-            background = FormTheme.surfaceDrawable(context, FormTheme.DANGER_BG, FormTheme.DANGER_BORDER, 14f, 1f)
+            background = FormTheme.pressableSurface(context, FormTheme.DANGER_BG, FormTheme.DANGER_BORDER, 14f, 1f)
             minHeight = dp(48)
             minimumHeight = dp(48)
         }
@@ -294,13 +338,10 @@ class PostRideSummaryView(
             textSize = 14f
             typeface = FormTheme.fontSemiBold
             setTextColor(FormTheme.INK)
-            background = FormTheme.surfaceDrawable(context, FormTheme.BTN_BG, FormTheme.BTN_BORDER, 12f, 1f)
+            background = FormTheme.pressableSurface(context, FormTheme.BTN_BG, FormTheme.BTN_BORDER, 12f, 1f)
             minHeight = dp(46)
             minimumHeight = dp(46)
-            setOnClickListener {
-                confirmBox.visibility = View.GONE
-                discardTrigger.visibility = View.VISIBLE
-            }
+            setOnClickListener { setDiscardStep(DiscardStep.IDLE) }
         }
         val confirmDiscardBtn = Button(context).apply {
             text = "Discard"
@@ -308,12 +349,14 @@ class PostRideSummaryView(
             stateListAnimator = null
             textSize = 14f
             typeface = FormTheme.fontBold
-            setTextColor(Color.WHITE)
-            background = FormTheme.surfaceDrawable(context, FormTheme.ALERT_RED, FormTheme.ALERT_RED, 12f, 0f)
+            setTextColor(FormTheme.WHITE)
+            background = FormTheme.pressableSurface(context, FormTheme.ALERT_RED, FormTheme.ALERT_RED, 12f, 0f)
             minHeight = dp(46)
             minimumHeight = dp(46)
             setOnClickListener {
-                confirmBox.visibility = View.GONE
+                hideKeyboard()
+                forgetRide()
+                setDiscardStep(DiscardStep.IDLE)
                 onDiscardRide()
             }
         }
@@ -322,13 +365,48 @@ class PostRideSummaryView(
         btnRow.addView(confirmDiscardBtn, LinearLayout.LayoutParams(0, dp(46), 1f))
         confirmBox.addView(btnRow)
 
-        discardTrigger.setOnClickListener {
-            discardTrigger.visibility = View.GONE
-            confirmBox.visibility = View.VISIBLE
-        }
+        discardTrigger.setOnClickListener { setDiscardStep(DiscardStep.CONFIRMING) }
 
         body.addView(discardTrigger, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)))
         body.addView(confirmBox, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        this.discardTrigger = discardTrigger
+        this.discardConfirmBox = confirmBox
+        setDiscardStep(DiscardStep.IDLE)
+    }
+
+    private fun setDiscardStep(step: DiscardStep) {
+        discardStep = step
+        discardTrigger?.visibility = if (step == DiscardStep.IDLE) View.VISIBLE else View.GONE
+        discardConfirmBox?.visibility = if (step == DiscardStep.CONFIRMING) View.VISIBLE else View.GONE
+    }
+
+    /** Reads the rider's entries out of the live views into [draft], for the ride they belong to. */
+    private fun captureDraft() {
+        val summary = boundSummary ?: return
+        val cards = typeCards ?: return
+        val panel = debriefPanel ?: return
+        val typedName = nameInput?.text?.toString()
+        draft = Draft(
+            rideStartMs = summary.startedAtMs,
+            name = typedName?.takeIf { it != summary.defaultName },
+            subtype = cards.getSelected().key,
+            debrief = panel.readDebrief()
+        )
+    }
+
+    /** The ride is saved or discarded: nothing of it may leak into the next summary. */
+    private fun forgetRide() {
+        draft = null
+        boundSummary = null
+    }
+
+    private fun hideKeyboard() {
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(windowToken, 0)
+        // Whichever field has focus (name or the debrief note) lets go, so the keyboard does not
+        // come back when this view is shown again.
+        findFocus()?.clearFocus()
     }
 
     private fun makeStatCell(label: String, value: String): LinearLayout = LinearLayout(context).apply {

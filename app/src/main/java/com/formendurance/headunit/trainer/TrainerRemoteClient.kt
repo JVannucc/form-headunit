@@ -6,7 +6,10 @@ import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 data class TrainerRemoteSnapshot(
     val laptopConnected: Boolean = false,
@@ -37,54 +40,79 @@ class TrainerRemoteClient(
     private val onState: (TrainerRemoteSnapshot) -> Unit,
     private val onError: (String) -> Unit
 ) {
-    private val executor = Executors.newSingleThreadExecutor()
+    /**
+     * One hand-off to a trainer. Polling and commands each get their own thread: they used to
+     * share one, and because the poll loop never returned, every button press sat in the queue
+     * until Exit and then fired in a burst.
+     */
+    private class Session(val origin: String, val code: String, val secret: String) {
+        val poller: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+        val commands: ExecutorService = Executors.newSingleThreadExecutor()
+        val canSend: Boolean get() = code.isNotEmpty() && secret.isNotEmpty()
+
+        fun shutdown() {
+            poller.shutdownNow()
+            // Drops anything still queued, so a stale tap can never reach the trainer later.
+            commands.shutdownNow()
+        }
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    @Volatile private var running = false
-    private var origin: String = "https://app.formendurance.com"
-    private var code: String = ""
-    private var secret: String = ""
+    /** Null when the remote is closed. Read from worker threads to drop results of an old session. */
+    @Volatile private var session: Session? = null
 
     fun start(origin: String, code: String, secret: String) {
         stop()
-        this.origin = origin.trimEnd('/')
-        this.code = code.uppercase().trim()
-        this.secret = secret.trim()
-        running = true
-        executor.execute { pollLoop() }
+        val s = Session(origin.trimEnd('/'), code.uppercase().trim(), secret.trim())
+        session = s
+        s.poller.scheduleWithFixedDelay({ pollOnce(s) }, 0L, 500L, TimeUnit.MILLISECONDS) // 2 Hz
     }
 
     fun stop() {
-        running = false
+        session?.shutdown()
+        session = null
+    }
+
+    /** Reports to the UI only while [s] is still the open session. */
+    private fun deliver(s: Session, block: () -> Unit) {
+        mainHandler.post { if (session === s) block() }
     }
 
     /** Sends any valid TrainerRemoteService::ACTIONS command immediately. */
     fun sendAction(action: String, extras: Map<String, Any> = emptyMap()) {
-        if (!running || code.isEmpty() || secret.isEmpty()) return
-        executor.execute {
-            runCatching {
-                val url = URL("$origin/ride/computer/$code/command")
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 4_000
-                    readTimeout = 4_000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json")
-                    setRequestProperty("Accept", "application/json")
-                    setRequestProperty("X-Form-Remote-Key", secret)
-                    setRequestProperty("X-Requested-With", "XMLHttpRequest")
+        val s = session ?: return
+        if (!s.canSend) return
+        runCatching {
+            s.commands.execute {
+                runCatching {
+                    val url = URL("${s.origin}/ride/computer/${s.code}/command")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 4_000
+                        readTimeout = 4_000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                        setRequestProperty("Accept", "application/json")
+                        setRequestProperty("X-Form-Remote-Key", s.secret)
+                        setRequestProperty("X-Requested-With", "XMLHttpRequest")
+                    }
+                    try {
+                        val body = JSONObject().apply {
+                            put("action", action)
+                            extras.forEach { (k, v) -> put(k, v) }
+                        }.toString()
+                        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
+                        val status = conn.responseCode
+                        if (status !in 200..299) deliver(s) { onError("Command failed (HTTP $status)") }
+                    } finally {
+                        conn.disconnect()
+                    }
+                }.onFailure { err ->
+                    deliver(s) { onError(err.message ?: "Command failed") }
                 }
-                val body = JSONObject().apply {
-                    put("action", action)
-                    extras.forEach { (k, v) -> put(k, v) }
-                }.toString()
-                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
-                conn.responseCode // flush
-                conn.disconnect()
-            }.onFailure { err ->
-                mainHandler.post { onError(err.message ?: "Command failed") }
             }
-        }
+        } // RejectedExecutionException: the session closed between the check and the submit.
     }
 
     fun pause() = sendAction("pause")
@@ -96,34 +124,32 @@ class TrainerRemoteClient(
     fun setPower(watts: Int) = sendAction("set-power", mapOf("watts" to watts.coerceIn(30, 2000)))
     fun setControlMode(mode: String) = sendAction("set-control-mode", mapOf("controlMode" to mode))
 
-    private fun pollLoop() {
-        while (running) {
-            runCatching {
-                val url = URL("$origin/ride/computer/$code/state")
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 4_000
-                    readTimeout = 4_000
-                    setRequestProperty("Accept", "application/json")
-                    setRequestProperty("X-Form-Remote-Key", secret)
-                    setRequestProperty("X-Requested-With", "XMLHttpRequest")
-                }
-                if (conn.responseCode in 200..299) {
-                    val text = conn.inputStream.bufferedReader().use { it.readText() }
-                    val parsed = parseState(JSONObject(text))
-                    mainHandler.post { onState(parsed) }
-                } else {
-                    mainHandler.post { onError("Trainer HTTP ${conn.responseCode}") }
-                }
-                conn.disconnect()
-            }.onFailure { err ->
-                mainHandler.post { onError(err.message ?: "Trainer offline") }
+    private fun pollOnce(s: Session) {
+        if (!s.canSend) return
+        runCatching {
+            val url = URL("${s.origin}/ride/computer/${s.code}/state")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 4_000
+                readTimeout = 4_000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("X-Form-Remote-Key", s.secret)
+                setRequestProperty("X-Requested-With", "XMLHttpRequest")
             }
             try {
-                Thread.sleep(500L) // 2 Hz snappy remote sync
-            } catch (_: InterruptedException) {
-                break
+                val status = conn.responseCode
+                if (status in 200..299) {
+                    val text = conn.inputStream.bufferedReader().use { it.readText() }
+                    val parsed = parseState(JSONObject(text))
+                    deliver(s) { onState(parsed) }
+                } else {
+                    deliver(s) { onError("Trainer HTTP $status") }
+                }
+            } finally {
+                conn.disconnect()
             }
+        }.onFailure { err ->
+            deliver(s) { onError(err.message ?: "Trainer offline") }
         }
     }
 
@@ -142,11 +168,15 @@ class TrainerRemoteClient(
             elapsedSec = snap.optInt("time", snap.optInt("elapsedSec", 0)),
             remainingSec = optIntOrNull(snap, "remaining"),
             controlMode = snap.optString("controlMode", "simulation"),
-            workoutName = snap.optString("workoutName").takeIf { it.isNotEmpty() },
-            stepLabel = snap.optString("stepLabel").takeIf { it.isNotEmpty() },
+            workoutName = optStringOrNull(snap, "workoutName"),
+            stepLabel = optStringOrNull(snap, "stepLabel"),
             paused = snap.optBoolean("paused", false)
         )
     }
+
+    /** `optString` turns a JSON null into the text "null"; this does not. */
+    private fun optStringOrNull(o: JSONObject, key: String): String? =
+        if (o.has(key) && !o.isNull(key)) o.optString(key).takeIf { it.isNotEmpty() } else null
 
     private fun optIntOrNull(o: JSONObject, key: String): Int? =
         if (o.has(key) && !o.isNull(key)) o.optInt(key) else null

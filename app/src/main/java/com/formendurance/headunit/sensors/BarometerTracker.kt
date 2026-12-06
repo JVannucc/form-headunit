@@ -35,6 +35,13 @@ class BarometerTracker(context: Context) : SensorEventListener {
 
     fun start() {
         val sensor = pressureSensor ?: return
+        // Start clean after standby: the first new sample sets the altitude outright. Otherwise
+        // the smoothing filter spent its first seconds catching up from a reading that could be
+        // hours old, and a ride started right after waking counted that as climbing or descending.
+        filteredAltitudeM = null
+        currentAltitudeM = null
+        lastAscentRefM = null
+        lastRawPressureHpa = null
         // ~1 Hz sampling with 1 s hardware FIFO batching for low power draw
         sensorManager.registerListener(this, sensor, 1_000_000, 1_000_000)
     }
@@ -56,14 +63,31 @@ class BarometerTracker(context: Context) : SensorEventListener {
         lastAscentRefM = filteredAltitudeM
     }
 
-    /** Calibrates sea-level pressure once from a strong GPS altitude fix. */
-    fun calibrateFromGps(gpsAltitudeM: Double, lastPressureHpa: Float? = lastRawPressureHpa) {
-        if (calibrated || lastPressureHpa == null || lastPressureHpa <= 300f) return
-        seaLevelHpa = (lastPressureHpa / (1.0 - gpsAltitudeM / 44330.0).pow(5.255)).toFloat()
-        calibrated = true
-        filteredAltitudeM = gpsAltitudeM
-        currentAltitudeM = gpsAltitudeM
-        lastAscentRefM = gpsAltitudeM
+    /**
+     * Sets the sea-level reference from a good GPS altitude.
+     *
+     * The first good fix sets it outright. After that, while no ride is being recorded, each
+     * good fix nudges it, so a unit that stays switched on for days follows the weather (a
+     * 10 hPa change is roughly 85 m of altitude error). During a ride the reference is left
+     * alone so the elevation trace never steps.
+     *
+     * Returns true when the reported altitude just jumped (first calibration), so the caller
+     * can restart anything measured from the old altitude, such as its grade window.
+     */
+    fun calibrateFromGps(gpsAltitudeM: Double, lastPressureHpa: Float? = lastRawPressureHpa): Boolean {
+        if (lastPressureHpa == null || lastPressureHpa <= 300f || !gpsAltitudeM.isFinite()) return false
+        if (gpsAltitudeM < -500.0 || gpsAltitudeM > 9_000.0) return false
+        val target = (lastPressureHpa / (1.0 - gpsAltitudeM / 44330.0).pow(5.255)).toFloat()
+        if (!calibrated) {
+            seaLevelHpa = target
+            calibrated = true
+            filteredAltitudeM = gpsAltitudeM
+            currentAltitudeM = gpsAltitudeM
+            lastAscentRefM = gpsAltitudeM
+            return true
+        }
+        if (!accumulateTotals) seaLevelHpa += 0.05f * (target - seaLevelHpa)
+        return false
     }
 
     private var lastRawPressureHpa: Float? = null

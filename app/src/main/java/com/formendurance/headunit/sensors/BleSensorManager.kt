@@ -75,27 +75,45 @@ class BleSensorManager(private val context: Context) {
     @Volatile var radarTargets: List<RadarTarget> = emptyList(); private set
     @Volatile var lastRadarPacketHex: String? = null; private set
 
-    private var lastHrAtMs = 0L
-    private var lastPwrAtMs = 0L
-    private var lastCadAtMs = 0L
-    private var lastPwrCadAtMs = 0L
-    private var lastCscCadAtMs = 0L
-    private var lastRadarAtMs = 0L
+    // Written on Bluetooth binder threads, read by the 1 Hz ride loop on the main thread.
+    @Volatile private var lastHrAtMs = 0L
+    @Volatile private var lastPwrAtMs = 0L
+    @Volatile private var lastCadAtMs = 0L
+    @Volatile private var lastRadarAtMs = 0L
 
-    // Separate crank revolution state per source so power meter + CSC cadence never overwrite each other
-    private var pwrLastCrankRevs: Int? = null
-    private var pwrLastCrankTime1024: Int? = null
-    private var cscLastCrankRevs: Int? = null
-    private var cscLastCrankTime1024: Int? = null
-    private var pwrCadenceRpm: Int? = null
-    private var cscCadenceRpm: Int? = null
+    /** Crank revolution state of one sensor: the last event counters and the cadence worked out from them. */
+    private class CrankState {
+        var revs: Int? = null
+        var time1024: Int? = null
+        /** When this sensor last reported a NEW crank revolution (not merely a repeat of the last one). */
+        var lastMoveAtMs = 0L
+        var cadenceRpm: Int? = null
+        var cadenceAtMs = 0L
+    }
+
+    // One state per sensor ("pwr:<address>" or "csc:<address>"), so two power meters (a crank
+    // meter and a smart trainer) or a power meter and a CSC sensor never overwrite each other's
+    // counters. A state exists only once that sensor has sent crank data, and is dropped when
+    // the sensor disconnects.
+    private val crankStates = ConcurrentHashMap<String, CrankState>()
+    private val crankLock = Any()
 
     val isHrConnected: Boolean
         get() = activeConnectedKeys.any { it.startsWith("hr:") } && (System.currentTimeMillis() - lastHrAtMs) < 10_000L
     val isPowerConnected: Boolean
         get() = activeConnectedKeys.any { it.startsWith("pwr:") } && (System.currentTimeMillis() - lastPwrAtMs) < 10_000L
+    /** A connected sensor is sending crank data (a CSC cadence sensor, or a power meter with cranks). */
+    val isCadenceConnected: Boolean
+        get() = activeConnectedKeys.any { key ->
+            val address = key.substringAfter(':')
+            crankStates.containsKey("pwr:$address") || crankStates.containsKey("csc:$address")
+        }
     val isRadarConnected: Boolean
         get() = activeConnectedKeys.any { it.startsWith("radar:") }
+
+    /** Addresses of the sensors linked right now, so the Sensors screen can mark the exact device. */
+    val connectedAddresses: Set<String>
+        get() = activeConnectedKeys.map { it.substringAfter(':') }.toSet()
 
     fun activeHeartRate(): Int? = if (System.currentTimeMillis() - lastHrAtMs < 6_000L) heartRateBpm else null
     fun activePower(): Int? = if (System.currentTimeMillis() - lastPwrAtMs < 4_000L) powerWatts else null
@@ -104,6 +122,8 @@ class BleSensorManager(private val context: Context) {
         if (System.currentTimeMillis() - lastRadarAtMs < 3_000L) radarTargets else emptyList()
 
     private var scanCallback: ScanCallback? = null
+    private var resolveScanCallback: ScanCallback? = null
+    private val stopResolveScanRunnable = Runnable { stopResolveScan() }
 
     fun startScan(onFound: (List<ScannedBleDevice>) -> Unit) {
         stopScan()
@@ -148,6 +168,9 @@ class BleSensorManager(private val context: Context) {
     }
 
     fun connectSensor(role: String, address: String, immediate: Boolean = false) {
+        // getRemoteDevice throws on anything that is not a MAC address (e.g. an iOS peripheral
+        // UUID from device sync); at boot that would be a crash loop.
+        if (!BluetoothAdapter.checkBluetoothAddress(address)) return
         val dev = adapter?.getRemoteDevice(address) ?: return
         val key = "$role:$address"
         desiredDevices[key] = role to address
@@ -178,26 +201,37 @@ class BleSensorManager(private val context: Context) {
     ) {
         if (unresolved.isEmpty()) return
         val scanner = adapter?.bluetoothLeScanner ?: return
+        stopResolveScan()
         val remaining = unresolved.toMutableList()
         val cb = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
+                // A result can still be in flight after the scan was stopped (standby): ignore it,
+                // or it would open a sensor link while the device is meant to be asleep.
+                if (resolveScanCallback !== this) return
                 val dev = result.device ?: return
                 val name = result.scanRecord?.deviceName ?: dev.name ?: return
                 val match = remaining.firstOrNull { it.second.equals(name, ignoreCase = true) } ?: return
                 remaining.remove(match)
                 onResolved(match.first, match.second, dev.address)
                 connectSensor(match.first, dev.address)
-                if (remaining.isEmpty()) runCatching { scanner.stopScan(this) }
+                if (remaining.isEmpty()) stopResolveScan()
             }
         }
-        runCatching {
-            scanner.startScan(cb)
-            mainHandler.postDelayed({ runCatching { scanner.stopScan(cb) } }, 12_000L)
-        }
+        resolveScanCallback = cb
+        runCatching { scanner.startScan(cb) }
+        mainHandler.postDelayed(stopResolveScanRunnable, 12_000L)
+    }
+
+    private fun stopResolveScan() {
+        mainHandler.removeCallbacks(stopResolveScanRunnable)
+        val cb = resolveScanCallback ?: return
+        resolveScanCallback = null
+        runCatching { adapter?.bluetoothLeScanner?.stopScan(cb) }
     }
 
     fun disconnectAll() {
         stopScan()
+        stopResolveScan()
         desiredDevices.clear()
         pendingRetries.values.forEach { mainHandler.removeCallbacks(it) }
         pendingRetries.clear()
@@ -205,6 +239,10 @@ class BleSensorManager(private val context: Context) {
         gatts.values.forEach { runCatching { it.close() } }
         gatts.clear()
         activeConnectedKeys.clear()
+        synchronized(crankLock) {
+            crankStates.clear()
+            recomputeCadence(System.currentTimeMillis())
+        }
     }
 
     private fun scheduleReconnect(role: String, key: String, address: String) {
@@ -240,6 +278,8 @@ class BleSensorManager(private val context: Context) {
                 gatt.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                 activeConnectedKeys -= key
+                // Keep the crank counters while another link to the same device is still up.
+                if (activeConnectedKeys.none { it.substringAfter(':') == address }) clearCrankState(address)
                 if (status != BluetoothGatt.GATT_SUCCESS || immediate) {
                     runCatching { gatt.close() }
                     gatts.remove(key)
@@ -282,7 +322,7 @@ class BleSensorManager(private val context: Context) {
 
         @Deprecated("API < 33 callback")
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-            handlePacket(role, characteristic.uuid, characteristic.value ?: return)
+            handlePacket(role, address, characteristic.uuid, characteristic.value ?: return)
         }
 
         override fun onCharacteristicChanged(
@@ -290,7 +330,7 @@ class BleSensorManager(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            handlePacket(role, characteristic.uuid, value)
+            handlePacket(role, address, characteristic.uuid, value)
         }
 
         private fun enableNextNotification(gatt: BluetoothGatt) {
@@ -308,12 +348,12 @@ class BleSensorManager(private val context: Context) {
         }
     }
 
-    private fun handlePacket(role: String, uuid: UUID, data: ByteArray) {
+    private fun handlePacket(role: String, address: String, uuid: UUID, data: ByteArray) {
         val now = System.currentTimeMillis()
         when (uuid) {
             UUID_HR_MEAS -> parseHeartRate(data, now)
-            UUID_PWR_MEAS -> parseCyclingPower(data, now)
-            UUID_CSC_MEAS -> parseCsc(data, now)
+            UUID_PWR_MEAS -> parseCyclingPower(address, data, now)
+            UUID_CSC_MEAS -> parseCsc(address, data, now)
             UUID_VARIA_RADAR_MEAS -> parseVariaRadar(data, now)
             else -> if (role == "radar") {
                 lastRadarPacketHex = data.joinToString(" ") { "%02X".format(it) }
@@ -339,7 +379,7 @@ class BleSensorManager(private val context: Context) {
         }
     }
 
-    private fun parseCyclingPower(data: ByteArray, now: Long) {
+    private fun parseCyclingPower(address: String, data: ByteArray, now: Long) {
         if (data.size < 4) return
         val flags = (data[0].toInt() and 0xFF) or ((data[1].toInt() and 0xFF) shl 8)
         val watts = (data[2].toInt() and 0xFF) or (data[3].toInt() shl 8) // signed SINT16
@@ -349,9 +389,11 @@ class BleSensorManager(private val context: Context) {
         var offset = 4
         // Pedal Power Balance Present (bit 0)
         if ((flags and 0x01) != 0 && data.size > offset) {
-            val rawPct = (data[offset].toInt() and 0xFF) / 2
-            val isReferenceRight = (flags and 0x02) != 0
-            leftBalancePct = if (isReferenceRight) (100 - rawPct) else rawPct
+            // Cycling Power Service: flags bit 1 = "Pedal Power Balance Reference", 1 = Left.
+            // With the bit set the value already IS the left-pedal share; this used to subtract
+            // it from 100, which swapped left and right for every meter that names its reference.
+            // With the bit clear the reference is unknown and the value is shown as received.
+            leftBalancePct = ((data[offset].toInt() and 0xFF) / 2).coerceIn(0, 100)
             offset += 1
         }
         // Accumulated Torque Present (bit 2)
@@ -362,11 +404,11 @@ class BleSensorManager(private val context: Context) {
         if ((flags and 0x20) != 0 && data.size >= offset + 4) {
             val revs = (data[offset].toInt() and 0xFF) or ((data[offset + 1].toInt() and 0xFF) shl 8)
             val time = (data[offset + 2].toInt() and 0xFF) or ((data[offset + 3].toInt() and 0xFF) shl 8)
-            updateCrankCadence(fromPower = true, revs = revs, time1024 = time, now = now)
+            updateCrankCadence("pwr:$address", revs = revs, time1024 = time, now = now)
         }
     }
 
-    private fun parseCsc(data: ByteArray, now: Long) {
+    private fun parseCsc(address: String, data: ByteArray, now: Long) {
         if (data.size < 5) return
         val flags = data[0].toInt() and 0xFF
         var offset = 1
@@ -374,45 +416,61 @@ class BleSensorManager(private val context: Context) {
         if ((flags and 0x02) != 0 && data.size >= offset + 4) {
             val revs = (data[offset].toInt() and 0xFF) or ((data[offset + 1].toInt() and 0xFF) shl 8)
             val time = (data[offset + 2].toInt() and 0xFF) or ((data[offset + 3].toInt() and 0xFF) shl 8)
-            updateCrankCadence(fromPower = false, revs = revs, time1024 = time, now = now)
+            updateCrankCadence("csc:$address", revs = revs, time1024 = time, now = now)
         }
     }
 
-    private fun updateCrankCadence(fromPower: Boolean, revs: Int, time1024: Int, now: Long) {
-        val prevRevs: Int?
-        val prevTime: Int?
-        if (fromPower) {
-            prevRevs = pwrLastCrankRevs
-            prevTime = pwrLastCrankTime1024
-            pwrLastCrankRevs = revs
-            pwrLastCrankTime1024 = time1024
-        } else {
-            prevRevs = cscLastCrankRevs
-            prevTime = cscLastCrankTime1024
-            cscLastCrankRevs = revs
-            cscLastCrankTime1024 = time1024
-        }
+    private fun updateCrankCadence(stateKey: String, revs: Int, time1024: Int, now: Long) {
+        synchronized(crankLock) { updateCrankCadenceLocked(stateKey, revs, time1024, now) }
+    }
+
+    private fun updateCrankCadenceLocked(stateKey: String, revs: Int, time1024: Int, now: Long) {
+        val st = crankStates.getOrPut(stateKey) { CrankState() }
+        val prevRevs = st.revs
+        val prevTime = st.time1024
+        st.revs = revs
+        st.time1024 = time1024
         if (prevRevs == null || prevTime == null) return
         val dRevs = (revs - prevRevs) and 0xFFFF
         val dTime = (time1024 - prevTime) and 0xFFFF
         var computed: Int? = null
         if (dRevs == 0) {
-            computed = 0
+            // Sensors notify faster than the cranks turn, so most packets repeat the previous
+            // crank event. That is "no news", not "stopped": hold the last cadence until no new
+            // revolution has arrived for 2.5 s (i.e. below ~24 rpm), then call it zero. Treating
+            // every repeat as 0 made cadence flicker to 0 and dragged the ride average down.
+            computed = if (now - st.lastMoveAtMs > 2_500L) 0 else st.cadenceRpm
         } else if (dTime > 0) {
             val rpm = ((dRevs.toDouble() / (dTime / 1024.0)) * 60.0).toInt()
-            if (rpm in 0..220) computed = rpm
+            if (rpm in 0..220) {
+                computed = rpm
+                st.lastMoveAtMs = now
+            }
         }
         if (computed == null) return
-        if (fromPower) {
-            pwrCadenceRpm = computed
-            lastPwrCadAtMs = now
-        } else {
-            cscCadenceRpm = computed
-            lastCscCadAtMs = now
-        }
-        val usePower = (now - lastPwrCadAtMs) < 4_000L && pwrCadenceRpm != null
-        cadenceRpm = if (usePower) pwrCadenceRpm else cscCadenceRpm
-        lastCadAtMs = if (usePower) lastPwrCadAtMs else lastCscCadAtMs
+        st.cadenceRpm = computed
+        st.cadenceAtMs = now
+        recomputeCadence(now)
+    }
+
+    private fun clearCrankState(address: String) = synchronized(crankLock) {
+        crankStates.keys.removeAll { it.endsWith(":$address") }
+        recomputeCadence(System.currentTimeMillis())
+    }
+
+    /**
+     * The one cadence the ride uses. A power meter's cranks win over a CSC sensor, as before;
+     * among several fresh sources the lowest key wins so the value does not jump between
+     * two devices. With nothing fresh, the most recent value is kept until it goes stale.
+     */
+    private fun recomputeCadence(now: Long) {
+        fun fresh(prefix: String) = crankStates.entries
+            .filter { it.key.startsWith(prefix) && it.value.cadenceRpm != null && now - it.value.cadenceAtMs < 4_000L }
+            .minByOrNull { it.key }?.value
+        val pick = fresh("pwr:") ?: fresh("csc:")
+            ?: crankStates.values.filter { it.cadenceRpm != null }.maxByOrNull { it.cadenceAtMs }
+        cadenceRpm = pick?.cadenceRpm
+        lastCadAtMs = pick?.cadenceAtMs ?: 0L
     }
 
     /**

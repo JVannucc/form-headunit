@@ -13,7 +13,11 @@ data class AthleteProfile(
     val athleteName: String = "Rider",
     val emergencyContactName: String? = null,
     val emergencyContactPhone: String? = null,
-    val syncedAtMs: Long = 0L
+    val syncedAtMs: Long = 0L,
+    /** Body weight for W/kg. Null when the phone has not sent one (or sent nonsense). */
+    val weightKg: Double? = null,
+    /** Anaerobic work capacity in joules. Null means the engine's default. */
+    val wPrimeJ: Double? = null
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("ftpWatts", ftpWatts)
@@ -22,18 +26,27 @@ data class AthleteProfile(
         if (emergencyContactName != null) put("emergencyContactName", emergencyContactName)
         if (emergencyContactPhone != null) put("emergencyContactPhone", emergencyContactPhone)
         put("syncedAtMs", syncedAtMs)
+        if (weightKg != null) put("weightKg", weightKg)
+        if (wPrimeJ != null) put("wPrimeJ", wPrimeJ)
     }
 
     companion object {
+        private fun JSONObject.optRanged(key: String, range: ClosedFloatingPointRange<Double>): Double? {
+            val v = optDouble(key, Double.NaN)
+            return if (!v.isNaN() && v in range) v else null
+        }
+
         fun fromJson(obj: JSONObject?): AthleteProfile {
             if (obj == null) return AthleteProfile()
             return AthleteProfile(
                 ftpWatts = obj.optInt("ftpWatts", 250).coerceIn(80, 600),
                 maxHrBpm = obj.optInt("maxHrBpm", 190).coerceIn(120, 230),
-                athleteName = obj.optString("athleteName", "Rider"),
-                emergencyContactName = obj.optString("emergencyContactName").takeIf { it.isNotBlank() },
-                emergencyContactPhone = obj.optString("emergencyContactPhone").takeIf { it.isNotBlank() },
-                syncedAtMs = obj.optLong("syncedAtMs", 0L)
+                athleteName = obj.optText("athleteName", "Rider"),
+                emergencyContactName = obj.optTextOrNull("emergencyContactName"),
+                emergencyContactPhone = obj.optTextOrNull("emergencyContactPhone"),
+                syncedAtMs = obj.optLong("syncedAtMs", 0L),
+                weightKg = obj.optRanged("weightKg", 30.0..200.0),
+                wPrimeJ = obj.optRanged("wPrimeJ", 5_000.0..50_000.0)
             )
         }
     }
@@ -53,7 +66,9 @@ data class WorkoutStep(
     val notes: String? = null
 ) {
     val resolvedDurationSec: Int
-        get() = durationSeconds ?: ((durationMinutes ?: 5.0) * 60.0).toInt().coerceAtLeast(10)
+        // The 10 s floor now covers a zero or negative durationSeconds too; it used to apply
+        // only to the minutes fallback, and a 0 s step skewed the whole workout timeline.
+        get() = (durationSeconds?.takeIf { it > 0 } ?: ((durationMinutes ?: 5.0) * 60.0).toInt()).coerceAtLeast(10)
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("phase", phase)
@@ -71,17 +86,17 @@ data class WorkoutStep(
 
     companion object {
         fun fromJson(obj: JSONObject): WorkoutStep = WorkoutStep(
-            phase = obj.optString("phase", "work"),
+            phase = obj.optText("phase", "work"),
             repeat = obj.optInt("repeat", 1).coerceAtLeast(1),
             durationSeconds = if (obj.has("durationSeconds") && !obj.isNull("durationSeconds")) obj.optInt("durationSeconds") else null,
             durationMinutes = if (obj.has("durationMinutes") && !obj.isNull("durationMinutes")) obj.optDouble("durationMinutes") else null,
             restSeconds = if (obj.has("restSeconds") && !obj.isNull("restSeconds")) obj.optInt("restSeconds") else null,
-            targetType = obj.optString("targetType").takeIf { it.isNotEmpty() },
-            targetValue = obj.optString("targetValue").takeIf { it.isNotEmpty() },
+            targetType = obj.optTextOrNull("targetType"),
+            targetValue = obj.optTextOrNull("targetValue"),
             targetMin = if (obj.has("targetMin") && !obj.isNull("targetMin")) obj.optDouble("targetMin") else null,
             targetMax = if (obj.has("targetMax") && !obj.isNull("targetMax")) obj.optDouble("targetMax") else null,
-            targetUnit = obj.optString("targetUnit").takeIf { it.isNotEmpty() },
-            notes = obj.optString("notes").takeIf { it.isNotEmpty() }
+            targetUnit = obj.optTextOrNull("targetUnit"),
+            notes = obj.optTextOrNull("notes")
         )
     }
 }
@@ -133,6 +148,11 @@ data class SyncedWorkout(
         val type = step.targetType?.lowercase() ?: ""
         val min = step.targetMin
         val max = step.targetMax
+        // A heart-rate, RPE, cadence or zone-number target is not a power target. Without this,
+        // "Zone 2" became a 2 x FTP watt target and "85 %HRmax" became 85% of FTP.
+        val notPower = listOf("heart", "hr", "bpm", "rpe", "cadence", "rpm", "zone", "pace", "speed")
+            .any { type.contains(it) || unit.contains(it) }
+        if (notPower) return Pair(null, null)
         if (min != null || max != null) {
             val lo = min ?: max!!
             val hi = max ?: min!!
@@ -179,12 +199,12 @@ data class SyncedWorkout(
                 stepsArr.optJSONObject(i)?.let { list += WorkoutStep.fromJson(it) }
             }
             return SyncedWorkout(
-                id = obj.optString("id", "workout"),
-                name = obj.optString("name", "Ride Workout"),
-                date = obj.optString("date", ""),
+                id = obj.optText("id", "workout"),
+                name = obj.optText("name", "Ride Workout"),
+                date = obj.optText("date", ""),
                 durationMinutes = obj.optInt("durationMinutes", 60),
-                description = obj.optString("description").takeIf { it.isNotEmpty() },
-                planName = obj.optString("planName").takeIf { it.isNotEmpty() },
+                description = obj.optTextOrNull("description"),
+                planName = obj.optTextOrNull("planName"),
                 steps = list
             )
         }
