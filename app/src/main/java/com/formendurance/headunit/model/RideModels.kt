@@ -83,7 +83,8 @@ data class DjiCameraState(
     val recordingSec: Int = 0,
     val batteryPercent: Int? = null,
     val mode: String = "VIDEO", // VIDEO | SLOW-MO | PHOTO | HYPERLAPSE
-    val deviceName: String? = null
+    val deviceName: String? = null,
+    val statusText: String? = null
 )
 
 data class LiveRideSnapshot(

@@ -521,6 +521,9 @@ class RideRecorderService : Service() {
         if (loc.hasAltitude() && loc.accuracy <= 15f) {
             barometer.calibrateFromGps(loc.altitude)
         }
+        if (djiRemote.state.connected) {
+            djiRemote.pushGpsLocation(loc)
+        }
         val nowMs = if (loc.elapsedRealtimeNanos > 0L) {
             loc.elapsedRealtimeNanos / 1_000_000L
         } else {

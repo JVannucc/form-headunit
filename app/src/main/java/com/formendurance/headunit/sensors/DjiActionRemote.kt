@@ -10,15 +10,29 @@ import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
+import android.location.Location
 import android.os.Handler
 import android.os.Looper
 import com.formendurance.headunit.model.DjiCameraState
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Calendar
+import java.util.TimeZone
 import java.util.UUID
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
- * BLE Remote Controller for DJI Osmo Action 4 (and Action 3 / 5 Pro).
- * Speaks DJI's DUML framing over BLE GATT characteristics 0xFFF5 (write) and 0xFFF4 (notify),
- * matching open-source lib-osmo-ble / node-osmo / osmo-action-remote protocol notes.
+ * BLE Remote Controller for DJI Osmo Action 4 / Action 5 Pro / Osmo 360.
+ *
+ * Implements DJI's official MIT-licensed R-SDK BLE protocol (dji-sdk/Osmo-GPS-Controller-Demo):
+ *  - Service 0xFFF0, Notify 0xFFF4, Write 0xFFF5 (WRITE_TYPE_NO_RESPONSE)
+ *  - Official 0xAA frame header (CRC-16 init 0x3AA3) & tail (CRC-32 init 0x00003AA3)
+ *  - Official 4-step 0019 pairing handshake + user confirmation code
+ *  - Camera Status Subscription (1D05) & Status Push parsing (1D02)
+ *  - Record Start/Stop (1D03), Mode Switch (1D04), QuickSwitch/Highlight (0011), Sleep/Wake (001A), GPS Push (0017)
  */
 @SuppressLint("MissingPermission")
 class DjiActionRemote(
@@ -31,27 +45,44 @@ class DjiActionRemote(
         val UUID_DJI_WRITE: UUID = UUID.fromString("0000fff5-0000-1000-8000-00805f9b34fb")
         val UUID_CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
-        // DUML Command Set 0x1D (Camera Control)
+        private const val SOF: Byte = 0xAA.toByte()
+
+        // R-SDK CmdType flags
+        private const val CMD_NO_RESPONSE: Byte = 0x00
+        private const val CMD_RESPONSE_OR_NOT: Byte = 0x01
+        private const val CMD_WAIT_RESULT: Byte = 0x02
+        private const val ACK_NO_RESPONSE: Byte = 0x20
+
+        // CmdSet 0x00 (Common)
+        private const val CMD_SET_COMMON = 0x00
+        private const val CMD_ID_KEY_REPORT = 0x11
+        private const val CMD_ID_GPS_PUSH = 0x17
+        private const val CMD_ID_CONNECTION = 0x19
+        private const val CMD_ID_POWER_MODE = 0x1A
+
+        // CmdSet 0x1D (Camera)
         private const val CMD_SET_CAMERA = 0x1D
         private const val CMD_ID_STATUS_PUSH = 0x02
         private const val CMD_ID_RECORD = 0x03
         private const val CMD_ID_MODE_SWITCH = 0x04
-        private const val CMD_ID_POWER_MODE = 0x05
-        private const val CMD_ID_QUICKSWITCH = 0x06
-        private const val CMD_ID_WIFI_SWITCH = 0x07
+        private const val CMD_ID_STATUS_SUB = 0x05
+
+        private const val CLIENT_DEVICE_ID = 0x464F524D // "FORM"
+        private const val RECORD_DEVICE_ID = 0x33FF0000
+        private const val MODE_DEVICE_ID = 0xFF330000.toInt()
     }
 
     enum class DjiMode(val label: String, val code: Byte) {
+        SLOW_MO("SLOW-MO", 0x00),
         VIDEO("VIDEO", 0x01),
-        SLOW_MO("SLOW-MO", 0x02),
-        PHOTO("PHOTO", 0x00),
-        HYPERLAPSE("HYPERLAPSE", 0x03)
+        PHOTO("PHOTO", 0x05),
+        HYPERLAPSE("HYPERLAPSE", 0x0A)
     }
 
     private val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
     private val adapter: BluetoothAdapter? get() = btManager.adapter
-
     private val handler = Handler(Looper.getMainLooper())
+
     private var gatt: BluetoothGatt? = null
     private var writeChar: BluetoothGattCharacteristic? = null
     private var seq: Int = 1
@@ -59,27 +90,36 @@ class DjiActionRemote(
     private var retryAttempt: Int = 0
     private var pendingRetry: Runnable? = null
 
+    private var protocolConnected = false
+    private var pairingRejected = false
+    private val rxLock = Object()
+    private val rxBuf = ByteArrayOutputStream()
+
     @Volatile var state: DjiCameraState = DjiCameraState()
         private set
 
-    fun connect(address: String) {
+    fun connect(address: String, immediate: Boolean = false) {
         closeGattOnly()
         targetAddress = address
         retryAttempt = 0
-        openGatt(address)
+        pairingRejected = false
+        openGatt(address, immediate)
     }
 
-    private fun openGatt(address: String) {
+    private fun openGatt(address: String, immediate: Boolean) {
         val dev = adapter?.getRemoteDevice(address) ?: return
-        state = state.copy(deviceName = dev.name ?: "DJI Action 4")
+        val name = dev.name ?: "DJI Osmo Action"
+        updateState(state.copy(deviceName = name, connected = false, statusText = "Connecting…"))
         runCatching {
-            gatt = dev.connectGatt(context, true, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            gatt = dev.connectGatt(context, !immediate, gattCallback, BluetoothDevice.TRANSPORT_LE)
         }
     }
 
     private fun closeGattOnly() {
         pendingRetry?.let { handler.removeCallbacks(it) }
         pendingRetry = null
+        protocolConnected = false
+        rxBuf.reset()
         runCatching { gatt?.close() }
         gatt = null
         writeChar = null
@@ -88,57 +128,113 @@ class DjiActionRemote(
     fun disconnect() {
         targetAddress = null
         retryAttempt = 0
+        pairingRejected = false
         closeGattOnly()
         updateState(DjiCameraState())
     }
 
-    /** Toggle recording on/off (can be mapped directly to a physical side button!). */
+    /** Toggle recording on/off (also mapped to Long Vol- on side button). */
     fun toggleRecording() {
-        if (!state.connected) return
+        if (!protocolConnected) return
         if (state.recording) stopRecording() else startRecording()
     }
 
     fun startRecording() {
-        // Payload: [0x00 = start video record]
-        sendDuml(CMD_SET_CAMERA, CMD_ID_RECORD, byteArrayOf(0x00, 0x00))
-        updateState(state.copy(recording = true, recordingSec = 0))
+        if (!protocolConnected) return
+        val payload = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(RECORD_DEVICE_ID)
+            put(0x00) // Start recording
+            putInt(0)
+        }.array()
+        sendRSdkFrame(CMD_SET_CAMERA, CMD_ID_RECORD, CMD_RESPONSE_OR_NOT, nextSeq(), payload)
     }
 
     fun stopRecording() {
-        // Payload: [0x01 = stop video record]
-        sendDuml(CMD_SET_CAMERA, CMD_ID_RECORD, byteArrayOf(0x01, 0x00))
-        updateState(state.copy(recording = false))
+        if (!protocolConnected) return
+        val payload = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(RECORD_DEVICE_ID)
+            put(0x01) // Stop recording
+            putInt(0)
+        }.array()
+        sendRSdkFrame(CMD_SET_CAMERA, CMD_ID_RECORD, CMD_RESPONSE_OR_NOT, nextSeq(), payload)
     }
 
-    /** Wake camera from low-power sleep over BLE. */
     fun wakeCamera() {
-        sendDuml(CMD_SET_CAMERA, CMD_ID_POWER_MODE, byteArrayOf(0x00))
+        if (!protocolConnected) return
+        sendRSdkFrame(CMD_SET_COMMON, CMD_ID_POWER_MODE, CMD_RESPONSE_OR_NOT, nextSeq(), byteArrayOf(0x00))
     }
 
-    /** Put camera into low-power sleep to save Action 4 battery between climbs/descents. */
     fun sleepCamera() {
-        sendDuml(CMD_SET_CAMERA, CMD_ID_POWER_MODE, byteArrayOf(0x01))
+        if (!protocolConnected) return
+        sendRSdkFrame(CMD_SET_COMMON, CMD_ID_POWER_MODE, CMD_RESPONSE_OR_NOT, nextSeq(), byteArrayOf(0x03))
+        updateState(state.copy(statusText = "Sleeping"))
     }
 
-    /** Switch Action 4 shooting mode directly (Video / Slow-Mo / Photo / Hyperlapse). */
     fun setMode(mode: DjiMode) {
-        sendDuml(CMD_SET_CAMERA, CMD_ID_MODE_SWITCH, byteArrayOf(mode.code))
+        if (!protocolConnected) return
+        val payload = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(MODE_DEVICE_ID)
+            put(mode.code)
+            put(0x01); put(0x47); put(0x39); put(0x36)
+        }.array()
+        sendRSdkFrame(CMD_SET_CAMERA, CMD_ID_MODE_SWITCH, CMD_RESPONSE_OR_NOT, nextSeq(), payload)
         updateState(state.copy(mode = mode.label))
     }
 
-    /** Trigger the Action 4 QuickSwitch button over BLE (cycles your configured presets). */
+    /** Cycles Action 4 QuickSwitch button over BLE (short press QS key code 0x02). */
     fun quickSwitch() {
-        sendDuml(CMD_SET_CAMERA, CMD_ID_QUICKSWITCH, byteArrayOf(0x01))
+        if (!protocolConnected) return
+        val payload = byteArrayOf(0x02, 0x01, 0x00, 0x00)
+        sendRSdkFrame(CMD_SET_COMMON, CMD_ID_KEY_REPORT, CMD_RESPONSE_OR_NOT, nextSeq(), payload)
     }
 
-    /** Temporarily enable or disable the Action 4's local Wi-Fi AP for live framing preview. */
-    fun setWifiEnabled(enabled: Boolean) {
-        sendDuml(CMD_SET_CAMERA, CMD_ID_WIFI_SWITCH, byteArrayOf(if (enabled) 0x01 else 0x00))
+    /** Drops a highlight marker during video or takes a snapshot (key code 0x03). */
+    fun highlightTag() {
+        if (!protocolConnected) return
+        val payload = byteArrayOf(0x03, 0x01, 0x00, 0x00)
+        sendRSdkFrame(CMD_SET_COMMON, CMD_ID_KEY_REPORT, CMD_RESPONSE_OR_NOT, nextSeq(), payload)
     }
 
-    /** Called by 1 Hz ride loop to keep clip timer ticking smoothly. */
+    /** Streams 1 Hz GPS coordinates & velocity to Action 4 so videos embed speed/route telemetry. */
+    fun pushGpsLocation(loc: Location) {
+        if (!protocolConnected) return
+        val cal = Calendar.getInstance(TimeZone.getTimeZone("GMT+08:00")).apply {
+            timeInMillis = loc.time.takeIf { it > 0L } ?: System.currentTimeMillis()
+        }
+        val ymd = cal.get(Calendar.YEAR) * 10000 + (cal.get(Calendar.MONTH) + 1) * 100 + cal.get(Calendar.DAY_OF_MONTH)
+        val hms = cal.get(Calendar.HOUR_OF_DAY) * 10000 + cal.get(Calendar.MINUTE) * 100 + cal.get(Calendar.SECOND)
+
+        val lonScaled = (loc.longitude * 10_000_000.0).roundToInt()
+        val latScaled = (loc.latitude * 10_000_000.0).roundToInt()
+        val altMm = if (loc.hasAltitude()) (loc.altitude * 1000.0).roundToInt() else 0
+
+        val speedCmS = if (loc.hasSpeed()) loc.speed * 100f else 0f
+        val bearingRad = Math.toRadians(if (loc.hasBearing()) loc.bearing.toDouble() else 0.0)
+        val vNorth = (speedCmS * cos(bearingRad)).toFloat()
+        val vEast = (speedCmS * sin(bearingRad)).toFloat()
+        val hAccMm = if (loc.hasAccuracy()) (loc.accuracy * 1000f).toInt().coerceAtLeast(1000) else 5000
+        val satCount = loc.extras?.getInt("satellites", 10)?.coerceIn(4, 30) ?: 10
+
+        val payload = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(ymd)
+            putInt(hms)
+            putInt(lonScaled)
+            putInt(latScaled)
+            putInt(altMm)
+            putFloat(vNorth)
+            putFloat(vEast)
+            putFloat(0f)
+            putInt(hAccMm)
+            putInt(hAccMm)
+            putInt(100)
+            putInt(satCount)
+        }.array()
+        sendRSdkFrame(CMD_SET_COMMON, CMD_ID_GPS_PUSH, CMD_NO_RESPONSE, nextSeq(), payload)
+    }
+
+    /** Called by 1 Hz ride loop to keep clip timer ticking smoothly between status pushes. */
     fun tickOneSecond() {
-        if (state.connected && state.recording) {
+        if (protocolConnected && state.recording) {
             updateState(state.copy(recordingSec = state.recordingSec + 1))
         }
     }
@@ -148,15 +244,35 @@ class DjiActionRemote(
         onStateChanged(next)
     }
 
+    private fun nextSeq(): Int {
+        seq = (seq + 1) and 0xFFFF
+        if (seq == 0) seq = 1
+        return seq
+    }
+
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 retryAttempt = 0
-                gatt.discoverServices()
+                protocolConnected = false
+                rxBuf.reset()
+                updateState(state.copy(connected = false, statusText = "Discovering services…"))
+                if (!gatt.requestMtu(247)) {
+                    gatt.discoverServices()
+                }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
+                protocolConnected = false
                 writeChar = null
-                updateState(state.copy(connected = false, recording = false))
-                if (status != BluetoothGatt.GATT_SUCCESS) {
+                rxBuf.reset()
+                val rejected = pairingRejected
+                updateState(
+                    state.copy(
+                        connected = false,
+                        recording = false,
+                        statusText = if (rejected) "Pairing rejected" else "Disconnected"
+                    )
+                )
+                if (!rejected && status != BluetoothGatt.GATT_SUCCESS) {
                     closeGattOnly()
                     val addr = targetAddress
                     if (addr != null) {
@@ -169,7 +285,9 @@ class DjiActionRemote(
                         retryAttempt = (retryAttempt + 1).coerceAtMost(4)
                         val r = Runnable {
                             pendingRetry = null
-                            if (targetAddress == addr && this@DjiActionRemote.gatt == null) openGatt(addr)
+                            if (targetAddress == addr && this@DjiActionRemote.gatt == null) {
+                                openGatt(addr, immediate = false)
+                            }
                         }
                         pendingRetry = r
                         handler.postDelayed(r, delayMs)
@@ -178,9 +296,16 @@ class DjiActionRemote(
             }
         }
 
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            gatt.discoverServices()
+        }
+
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) return
-            val svc = gatt.getService(UUID_DJI_SERVICE) ?: return
+            val svc = gatt.getService(UUID_DJI_SERVICE) ?: run {
+                updateState(state.copy(statusText = "DJI service 0xFFF0 not found"))
+                return
+            }
             writeChar = svc.getCharacteristic(UUID_DJI_WRITE)
             val notify = svc.getCharacteristic(UUID_DJI_NOTIFY)
             if (notify != null) {
@@ -191,14 +316,19 @@ class DjiActionRemote(
                     cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                     @Suppress("DEPRECATION")
                     gatt.writeDescriptor(cccd)
+                    return
                 }
             }
-            updateState(state.copy(connected = writeChar != null))
+            sendPairingRequest()
+        }
+
+        override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            sendPairingRequest()
         }
 
         @Deprecated("API < 33")
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-            parseDumlStatus(characteristic.value ?: return)
+            onNotifyBytes(characteristic.value ?: return)
         }
 
         override fun onCharacteristicChanged(
@@ -206,84 +336,217 @@ class DjiActionRemote(
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            parseDumlStatus(value)
+            onNotifyBytes(value)
         }
     }
 
-    /**
-     * Parses incoming DUML camera status notifications (recording flag & battery %).
-     */
-    private fun parseDumlStatus(frame: ByteArray) {
-        if (frame.size < 13 || (frame[0].toInt() and 0xFF) != 0xAA) return
-        val cmdSet = frame[9].toInt() and 0xFF
-        val cmdId = frame[10].toInt() and 0xFF
-        if (cmdSet == CMD_SET_CAMERA && cmdId == CMD_ID_STATUS_PUSH && frame.size >= 18) {
-            val camMode = frame[11].toInt() and 0xFF
-            val isRec = (frame[12].toInt() and 0x01) != 0 || camMode == 0x03
-            val batt = (frame[15].toInt() and 0xFF).takeIf { it in 1..100 } ?: state.batteryPercent
+    /** Step 1 of official DJI 0019 handshake: initiate protocol pairing request. */
+    private fun sendPairingRequest() {
+        val code = (1000..9999).random()
+        updateState(state.copy(connected = false, statusText = "Confirm code $code on camera…"))
+        val payload = ByteBuffer.allocate(33).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(CLIENT_DEVICE_ID)
+            put(6.toByte())
+            put(byteArrayOf(0x46, 0x4F, 0x52, 0x4D, 0x00, 0x01))
+            put(ByteArray(10)) // remaining mac_addr[16]
+            putInt(0)          // fw_version
+            put(0.toByte())    // conidx
+            put(0.toByte())    // verify_mode: 0 = auto check saved bond, show popup if needed
+            putShort(code.toShort())
+            putInt(0)          // reserved[4]
+        }.array()
+        sendRSdkFrame(CMD_SET_COMMON, CMD_ID_CONNECTION, CMD_WAIT_RESULT, nextSeq(), payload)
+    }
+
+    /** Reassembles potentially fragmented R-SDK packets starting with SOF 0xAA. */
+    private fun onNotifyBytes(chunk: ByteArray) {
+        if (chunk.isEmpty()) return
+        val readyFrames = mutableListOf<ByteArray>()
+        synchronized(rxLock) {
+            rxBuf.write(chunk)
+            val bytes = rxBuf.toByteArray()
+            var pos = 0
+
+            while (pos < bytes.size) {
+                while (pos < bytes.size && bytes[pos] != SOF) pos++
+                if (bytes.size - pos < 16) break
+                val verLen = (bytes[pos + 1].toInt() and 0xFF) or ((bytes[pos + 2].toInt() and 0xFF) shl 8)
+                val totalLen = verLen and 0x03FF
+                if (totalLen < 16 || totalLen > 512) {
+                    pos++
+                    continue
+                }
+                if (bytes.size - pos < totalLen) break
+                val frame = bytes.copyOfRange(pos, pos + totalLen)
+                if (verifyFrameCrcs(frame)) {
+                    readyFrames += frame
+                    pos += totalLen
+                } else {
+                    pos++
+                }
+            }
+
+            rxBuf.reset()
+            if (pos < bytes.size) {
+                rxBuf.write(bytes, pos, bytes.size - pos)
+            }
+        }
+        readyFrames.forEach { handleRSdkFrame(it) }
+    }
+
+    private fun verifyFrameCrcs(frame: ByteArray): Boolean {
+        val headerCrc = u16LE(frame, 10)
+        if (calculateCrc16(frame, 0, 10) != headerCrc) return false
+        val bodyCrc = u32LE(frame, frame.size - 4)
+        return calculateCrc32(frame, 0, frame.size - 4) == bodyCrc
+    }
+
+    private fun handleRSdkFrame(frame: ByteArray) {
+        val cmdType = frame[3].toInt() and 0xFF
+        val rxSeq = u16LE(frame, 8)
+        val cmdSet = frame[12].toInt() and 0xFF
+        val cmdId = frame[13].toInt() and 0xFF
+        val data = frame.copyOfRange(14, frame.size - 4)
+
+        // Official Step 3 & Step 4: Camera sends 0019 Command Frame with verify_mode == 2
+        if (cmdSet == CMD_SET_COMMON && cmdId == CMD_ID_CONNECTION && (cmdType and 0x20) == 0) {
+            if (data.size >= 29) {
+                val verifyMode = data[26].toInt() and 0xFF
+                val verifyResult = u16LE(data, 27)
+                if (verifyMode == 2 && verifyResult == 0) {
+                    val ackPayload = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN).apply {
+                        putInt(CLIENT_DEVICE_ID)
+                        put(0.toByte()) // ret_code = 0 (approved)
+                        putInt(0)       // single camera index 0
+                    }.array()
+                    sendRSdkFrame(CMD_SET_COMMON, CMD_ID_CONNECTION, ACK_NO_RESPONSE, rxSeq, ackPayload)
+                    protocolConnected = true
+                    updateState(state.copy(connected = true, statusText = "Connected"))
+                    // Subscribe to periodic + state-change camera status (1D05) at 2 Hz
+                    sendRSdkFrame(
+                        CMD_SET_CAMERA,
+                        CMD_ID_STATUS_SUB,
+                        CMD_NO_RESPONSE,
+                        nextSeq(),
+                        byteArrayOf(0x03, 20, 0x00, 0x00, 0x00, 0x00)
+                    )
+                } else if (verifyMode == 2) {
+                    pairingRejected = true
+                    protocolConnected = false
+                    updateState(state.copy(connected = false, statusText = "Pairing rejected on camera"))
+                    runCatching { gatt?.disconnect() }
+                }
+            }
+            return
+        }
+
+        // Official Camera Status Push (1D02)
+        if (cmdSet == CMD_SET_CAMERA && cmdId == CMD_ID_STATUS_PUSH && data.size >= 6) {
+            val camMode = data[0].toInt() and 0xFF
+            val camStatus = data[1].toInt() and 0xFF
+            val isRec = camStatus == 0x03 || camStatus == 0x05
+            val recTimeSec = u16LE(data, 5)
+            val powerMode = if (data.size >= 29) (data[28].toInt() and 0xFF) else 0
+            val batt = if (data.size >= 38) (data[37].toInt() and 0xFF).takeIf { it in 1..100 } else state.batteryPercent
+            val modeLabel = when (camMode) {
+                0x00 -> "SLOW-MO"
+                0x01 -> "VIDEO"
+                0x02 -> "TIMELAPSE"
+                0x05 -> "PHOTO"
+                0x0A -> "HYPERLAPSE"
+                0x1A -> "LIVE"
+                0x28 -> "SUPERNIGHT"
+                else -> state.mode
+            }
+            val nextStatus = when {
+                powerMode == 3 -> "Sleeping"
+                isRec -> "Recording"
+                else -> "Ready"
+            }
+            protocolConnected = true
             updateState(
                 state.copy(
                     connected = true,
                     recording = isRec,
-                    recordingSec = if (isRec) state.recordingSec else 0,
-                    batteryPercent = batt
+                    recordingSec = if (isRec) recTimeSec else 0,
+                    batteryPercent = batt,
+                    mode = modeLabel,
+                    statusText = nextStatus
                 )
             )
         }
     }
 
-    /**
-     * Builds and writes a DJI DUML frame:
-     * [0xAA][lenLo][lenHi_ver][crc8][sender][receiver][seqLo][seqHi][cmdType][cmdSet][cmdId][payload...][crc16Lo][crc16Hi]
-     */
-    private fun sendDuml(cmdSet: Int, cmdId: Int, payload: ByteArray) {
+    private fun sendRSdkFrame(cmdSet: Int, cmdId: Int, cmdType: Byte, frameSeq: Int, payload: ByteArray) {
         val g = gatt ?: return
         val ch = writeChar ?: return
-        val totalLen = 11 + payload.size + 2
+        val totalLen = 18 + payload.size
         val frame = ByteArray(totalLen)
-        frame[0] = 0xAA.toByte()
-        frame[1] = (totalLen and 0xFF).toByte()
-        frame[2] = (((totalLen shr 8) and 0x03) or 0x04).toByte() // version 1
-        frame[3] = crc8Dji(frame, 0, 3)
-        frame[4] = 0x02 // sender: remote
-        frame[5] = 0x01 // receiver: camera
-        val s = seq++
-        frame[6] = (s and 0xFF).toByte()
-        frame[7] = ((s shr 8) and 0xFF).toByte()
-        frame[8] = 0x40 // cmdType: request + ack
-        frame[9] = cmdSet.toByte()
-        frame[10] = cmdId.toByte()
-        System.arraycopy(payload, 0, frame, 11, payload.size)
-        val crc = crc16Dji(frame, 0, totalLen - 2)
-        frame[totalLen - 2] = (crc and 0xFF).toByte()
-        frame[totalLen - 1] = ((crc shr 8) and 0xFF).toByte()
+        val verLen = totalLen and 0x03FF
+        frame[0] = SOF
+        frame[1] = (verLen and 0xFF).toByte()
+        frame[2] = ((verLen ushr 8) and 0xFF).toByte()
+        frame[3] = cmdType
+        frame[4] = 0x00 // ENC = none
+        frame[5] = 0x00
+        frame[6] = 0x00
+        frame[7] = 0x00
+        frame[8] = (frameSeq and 0xFF).toByte()
+        frame[9] = ((frameSeq ushr 8) and 0xFF).toByte()
+        val c16 = calculateCrc16(frame, 0, 10)
+        frame[10] = (c16 and 0xFF).toByte()
+        frame[11] = ((c16 ushr 8) and 0xFF).toByte()
+        frame[12] = cmdSet.toByte()
+        frame[13] = cmdId.toByte()
+        System.arraycopy(payload, 0, frame, 14, payload.size)
+        val c32 = calculateCrc32(frame, 0, totalLen - 4)
+        val tail = totalLen - 4
+        frame[tail] = (c32 and 0xFF).toByte()
+        frame[tail + 1] = ((c32 ushr 8) and 0xFF).toByte()
+        frame[tail + 2] = ((c32 ushr 16) and 0xFF).toByte()
+        frame[tail + 3] = ((c32 ushr 24) and 0xFF).toByte()
 
-        ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        ch.writeType = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        }
         @Suppress("DEPRECATION")
         ch.value = frame
         @Suppress("DEPRECATION")
         g.writeCharacteristic(ch)
     }
 
-    private fun crc8Dji(data: ByteArray, offset: Int, len: Int): Byte {
-        var crc = 0x77
-        for (i in offset until offset + len) {
-            crc = crc xor (data[i].toInt() and 0xFF)
-            repeat(8) {
-                crc = if ((crc and 0x01) != 0) (crc ushr 1) xor 0x8C else crc ushr 1
-            }
-        }
-        return (crc and 0xFF).toByte()
-    }
+    private fun u16LE(b: ByteArray, o: Int): Int =
+        (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8)
 
-    private fun crc16Dji(data: ByteArray, offset: Int, len: Int): Int {
-        var crc = 0x3692
+    private fun u32LE(b: ByteArray, o: Int): Long =
+        (b[o].toLong() and 0xFFL) or
+            ((b[o + 1].toLong() and 0xFFL) shl 8) or
+            ((b[o + 2].toLong() and 0xFFL) shl 16) or
+            ((b[o + 3].toLong() and 0xFFL) shl 24)
+
+    /** Exact DJI R-SDK CRC-16 (poly 0xA001, init 0x3AA3, no final XOR). */
+    private fun calculateCrc16(data: ByteArray, offset: Int, len: Int): Int {
+        var crc = 0x3AA3
         for (i in offset until offset + len) {
             crc = crc xor (data[i].toInt() and 0xFF)
             repeat(8) {
-                crc = if ((crc and 0x01) != 0) (crc ushr 1) xor 0x8408 else crc ushr 1
+                crc = if ((crc and 0x0001) != 0) (crc ushr 1) xor 0xA001 else (crc ushr 1)
             }
         }
         return crc and 0xFFFF
+    }
+
+    /** Exact DJI R-SDK CRC-32 (poly 0xEDB88320, init 0x00003AA3, no final XOR). */
+    private fun calculateCrc32(data: ByteArray, offset: Int, len: Int): Long {
+        var crc = 0x00003AA3L
+        for (i in offset until offset + len) {
+            crc = crc xor (data[i].toLong() and 0xFFL)
+            repeat(8) {
+                crc = if ((crc and 1L) != 0L) (crc ushr 1) xor 0xEDB88320L else (crc ushr 1)
+            }
+        }
+        return crc and 0xFFFFFFFFL
     }
 }

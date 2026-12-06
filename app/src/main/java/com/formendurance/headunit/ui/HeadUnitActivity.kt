@@ -77,7 +77,6 @@ class HeadUnitActivity : AppCompatActivity() {
 
     private lateinit var store: LocalStore
     private lateinit var offlineMaps: com.formendurance.headunit.map.OfflineMapManager
-    private lateinit var djiPreview: com.formendurance.headunit.sensors.DjiLivePreviewClient
     private lateinit var companionServer: BleCompanionServer
     private lateinit var trainerRemote: TrainerRemoteClient
     private var recorder: RideRecorderService? = null
@@ -148,8 +147,6 @@ class HeadUnitActivity : AppCompatActivity() {
     // DJI sheet widgets
     private lateinit var djiSheetStatus: TextView
     private lateinit var djiRecBigBtn: Button
-    private lateinit var djiPreviewSurface: android.view.SurfaceView
-    private lateinit var djiPreviewBtn: Button
 
     // Home widgets (Editorial Form Overview 1:1)
     private lateinit var homeDateText: TextView
@@ -255,9 +252,6 @@ class HeadUnitActivity : AppCompatActivity() {
 
         store = LocalStore(this)
         offlineMaps = com.formendurance.headunit.map.OfflineMapManager(this)
-        djiPreview = com.formendurance.headunit.sensors.DjiLivePreviewClient(this) { status ->
-            runOnUiThread { djiSheetStatus.text = status }
-        }
         buildUi()
         hideSystemBars()
         page3Track.offlineMaps = offlineMaps
@@ -331,7 +325,6 @@ class HeadUnitActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         uiHandler.removeCallbacks(autoDismissDrawerRunnable)
-        djiPreview.stopPreview()
         offlineMaps.closeAll()
         trainerRemote.stop()
         companionServer.stop()
@@ -762,7 +755,7 @@ class HeadUnitActivity : AppCompatActivity() {
                     )
                 )
                 when (d.kind) {
-                    "DJI" -> recorder?.djiRemote?.connect(d.address)
+                    "DJI" -> recorder?.djiRemote?.connect(d.address, immediate = true)
                     "RADAR" -> recorder?.bleSensors?.connectSensor("radar", d.address, immediate = true)
                     "HR" -> recorder?.bleSensors?.connectSensor("hr", d.address, immediate = true)
                     "PWR" -> recorder?.bleSensors?.connectSensor("pwr", d.address, immediate = true)
@@ -1939,40 +1932,28 @@ class HeadUnitActivity : AppCompatActivity() {
             isFocusable = true
         }
         val kicker = TextView(this).apply {
-            text = "DJI OSMO ACTION 4 · BLE REMOTE"
+            text = "DJI OSMO ACTION · BLE REMOTE"
             setTextColor(FormTheme.MUTED)
             textSize = 10f
             letterSpacing = 0.12f
             typeface = FormTheme.fontBold
         }
         djiSheetStatus = TextView(this).apply {
-            text = "VIDEO · BLE"
+            text = "Connect DJI in Sensors."
             setTextColor(FormTheme.INK)
-            textSize = 24f
+            textSize = 22f
             letterSpacing = -0.03f
             typeface = FormTheme.fontSemiBold
             fontFeatureSettings = "tnum"
             setPadding(0, dp(4), 0, dp(14))
         }
         djiRecBigBtn = makeSteelButton("Start recording", FormTheme.WHITE, FormTheme.BLACK, FormTheme.WHITE, radiusDp = 28) {
-            recorder?.toggleDjiRecording()
-            toggleDjiSheet(false)
-        }
-        djiPreviewSurface = android.view.SurfaceView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(170))
-            visibility = View.GONE
-        }
-        djiPreviewBtn = makeSteelButton("Live viewfinder (Wi-Fi)", FormTheme.BTN_BG, FormTheme.ACCENT, FormTheme.ACCENT) {
-            if (djiPreview.active) {
-                djiPreview.stopPreview()
-                recorder?.djiRemote?.setWifiEnabled(false)
-                djiPreviewSurface.visibility = View.GONE
-                djiPreviewBtn.text = "Live viewfinder (Wi-Fi)"
+            if (!currentSnap.djiState.connected) {
+                toggleDjiSheet(false)
+                selectMainTab("sensors")
             } else {
-                djiPreviewSurface.visibility = View.VISIBLE
-                djiPreviewBtn.text = "Close viewfinder"
-                recorder?.djiRemote?.setWifiEnabled(true)
-                djiPreview.startPreview(djiPreviewSurface.holder)
+                recorder?.toggleDjiRecording()
+                toggleDjiSheet(false)
             }
         }
 
@@ -2006,11 +1987,17 @@ class HeadUnitActivity : AppCompatActivity() {
         val qsBtn = makeSteelButton("QuickSwitch", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
             recorder?.djiRemote?.quickSwitch()
         }
+        val tagBtn = makeSteelButton("Highlight", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
+            recorder?.djiRemote?.highlightTag()
+            recorder?.audioCues?.lapMarked()
+        }
         val sleepBtn = makeSteelButton("Sleep Cam", FormTheme.BTN_BG, FormTheme.MUTED, FormTheme.BTN_BORDER) {
             recorder?.djiRemote?.sleepCamera()
             toggleDjiSheet(false)
         }
         powerRow.addView(qsBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
+        powerRow.addView(spacer(dp(8)))
+        powerRow.addView(tagBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
         powerRow.addView(spacer(dp(8)))
         powerRow.addView(sleepBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
 
@@ -2020,12 +2007,8 @@ class HeadUnitActivity : AppCompatActivity() {
 
         djiSheetView.addView(kicker)
         djiSheetView.addView(djiSheetStatus)
-        djiSheetView.addView(djiPreviewSurface)
-        djiSheetView.addView(spacer(dp(8)))
         djiSheetView.addView(djiRecBigBtn)
-        djiSheetView.addView(spacer(dp(8)))
-        djiSheetView.addView(djiPreviewBtn)
-        djiSheetView.addView(spacer(dp(10)))
+        djiSheetView.addView(spacer(dp(12)))
         djiSheetView.addView(modeRow1)
         djiSheetView.addView(spacer(dp(8)))
         djiSheetView.addView(modeRow2)
@@ -2035,19 +2018,24 @@ class HeadUnitActivity : AppCompatActivity() {
         djiSheetView.addView(closeBtn)
     }
 
+    private fun updateDjiSheetUi() {
+        if (!::djiSheetStatus.isInitialized || !showingDjiSheet) return
+        val dji = currentSnap.djiState
+        if (!dji.connected) {
+            djiSheetStatus.text = dji.statusText ?: "Not connected"
+            djiRecBigBtn.text = "Connect DJI in Sensors."
+            return
+        }
+        val batt = dji.batteryPercent?.let { " · $it%" } ?: ""
+        val recSuffix = if (dji.recording) " · REC ${formatSec(dji.recordingSec)}" else " · GPS Linked"
+        djiSheetStatus.text = "${dji.mode}$batt$recSuffix"
+        djiRecBigBtn.text = if (dji.recording) "Stop recording (${formatSec(dji.recordingSec)})" else "Start recording"
+    }
+
     private fun toggleDjiSheet(show: Boolean) {
         showingDjiSheet = show
-        if (!show && djiPreview.active) {
-            djiPreview.stopPreview()
-            recorder?.djiRemote?.setWifiEnabled(false)
-            djiPreviewSurface.visibility = View.GONE
-            djiPreviewBtn.text = "Live viewfinder (Wi-Fi)"
-        }
         if (show) {
-            val dji = currentSnap.djiState
-            val batt = dji.batteryPercent?.let { "$it% BATTERY" } ?: "BLE"
-            djiSheetStatus.text = "${dji.mode} · $batt"
-            djiRecBigBtn.text = if (dji.recording) "Stop recording (${formatSec(dji.recordingSec)})" else "Start recording"
+            updateDjiSheetUi()
             setScreenGround(FormTheme.GROUND)
             topBar.setPadding(dp(16), 0, dp(16), 0)
             contentHost.setPadding(dp(16), 0, dp(16), 0)
@@ -2397,6 +2385,7 @@ class HeadUnitActivity : AppCompatActivity() {
         if (currentMainTab == "sensors" && sensorsView.visibility == View.VISIBLE) {
             renderSensorsView()
         }
+        if (showingDjiSheet) updateDjiSheetUi()
         if (quickDrawerOpen) updateDrawerState()
         if (!s.isRecording) return
 

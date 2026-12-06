@@ -337,7 +337,9 @@ class SensorsScreenView(
             dji.batteryPercent?.let { parts.add("$it%") }
             if (dji.recording) parts.add("REC")
             parts.joinToString(" · ")
-        } else null
+        } else {
+            dji.statusText
+        }
 
         if (djiDevices.isEmpty()) {
             card.addView(buildEmptyRow(SensorGlyph.CAMERA, "No DJI Osmo Action 4 saved"))
@@ -363,9 +365,9 @@ class SensorsScreenView(
         }
         val djiBtn = Button(context).apply {
             text = if (dji.recording) {
-                "DJI Recording · Open Remote & Viewfinder"
+                "DJI Recording · Open Remote"
             } else {
-                "Open DJI Remote & Viewfinder"
+                "Open DJI Remote"
             }
             isAllCaps = false
             stateListAnimator = null

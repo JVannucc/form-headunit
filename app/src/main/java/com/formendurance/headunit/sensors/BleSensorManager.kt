@@ -61,6 +61,10 @@ class BleSensorManager(private val context: Context) {
         // De-facto Bike Radar BLE service (Garmin Varia RTL515, Magene L508, Bryton, etc.)
         val UUID_VARIA_SERVICE: UUID = UUID.fromString("6a4e3200-667b-11e3-949a-0800200c9a66")
         val UUID_VARIA_RADAR_MEAS: UUID = UUID.fromString("6a4e3203-667b-11e3-949a-0800200c9a66")
+
+        // DJI Osmo Action 4 / 5 Pro BLE service & manufacturer ID (0x08AA = SZ DJI Technology)
+        val UUID_DJI_SERVICE: UUID = UUID.fromString("0000fff0-0000-1000-8000-00805f9b34fb")
+        const val DJI_MANUFACTURER_ID = 0x08AA
     }
 
     private val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -119,15 +123,22 @@ class BleSensorManager(private val context: Context) {
         val cb = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val dev = result.device ?: return
-                val name = result.scanRecord?.deviceName ?: dev.name ?: return
-                if (name.isBlank()) return
-                val uuids = result.scanRecord?.serviceUuids?.map { it.uuid } ?: emptyList()
+                val scanRec = result.scanRecord
+                val rawName = scanRec?.deviceName ?: dev.name
+                val uuids = scanRec?.serviceUuids?.map { it.uuid } ?: emptyList()
+                val djiMfg = scanRec?.getManufacturerSpecificData(DJI_MANUFACTURER_ID)
+                val isDjiMfg = djiMfg != null && djiMfg.size >= 3 && (djiMfg[2].toInt() and 0xFF) == 0xFA
+                val isDji = isDjiMfg || UUID_DJI_SERVICE in uuids ||
+                    (rawName != null && (rawName.contains("Osmo", true) || rawName.contains("Action", true) ||
+                        rawName.contains("DJI", true) || rawName.contains("OA4", true) || rawName.contains("OA5", true)))
+                val name = rawName?.takeIf { it.isNotBlank() }
+                    ?: if (isDji) "DJI Osmo Action" else return
                 val kind = when {
                     UUID_PWR_SERVICE in uuids -> "PWR"
                     UUID_HR_SERVICE in uuids -> "HR"
                     UUID_CSC_SERVICE in uuids -> "CSC"
                     UUID_VARIA_SERVICE in uuids || name.contains("TR70", true) || name.contains("Radar", true) || name.contains("Varia", true) -> "RADAR"
-                    name.contains("Osmo", true) || name.contains("Action", true) || name.contains("DJI", true) -> "DJI"
+                    isDji -> "DJI"
                     else -> "BLE"
                 }
                 found[dev.address] = ScannedBleDevice(dev.address, name, result.rssi, kind)
