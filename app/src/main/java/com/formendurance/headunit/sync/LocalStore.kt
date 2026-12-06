@@ -49,6 +49,7 @@ data class SavedBleDevice(
 class LocalStore(context: Context) {
     private val dir = context.filesDir
     private val ridesDir = File(dir, "pending_rides").apply { mkdirs() }
+    private val detailsDir = File(dir, "activity_details").apply { mkdirs() }
     private val prefs = context.getSharedPreferences("form_headunit", Context.MODE_PRIVATE)
     private val workoutsFile = File(dir, "workouts.json")
     private val profileFile = File(dir, "profile.json")
@@ -164,6 +165,47 @@ class LocalStore(context: Context) {
         val arr = JSONArray().apply { remaining.forEach { put(it) } }
         historyFile.writeText(arr.toString())
         deletePendingFit(id)
+        deleteActivityDetail(id)
+    }
+
+    /** Updates an existing ride entry (plus cached detail & pending sidecar metadata) in place. */
+    fun updateRideHistoryEntry(id: String, mutator: (JSONObject) -> Unit) {
+        val entries = loadRideHistory()
+        var updatedEntry: JSONObject? = null
+        val next = entries.map { entry ->
+            if (entry.optString("id") == id) {
+                val copy = JSONObject(entry.toString())
+                mutator(copy)
+                updatedEntry = copy
+                copy
+            } else {
+                entry
+            }
+        }
+        val arr = JSONArray().apply { next.forEach { put(it) } }
+        historyFile.writeText(arr.toString())
+
+        loadActivityDetail(id)?.let { detail ->
+            mutator(detail)
+            saveActivityDetail(id, detail)
+        }
+
+        if (File(ridesDir, "$id.fit").exists()) {
+            val meta = loadPendingRideMeta(id) ?: JSONObject().apply {
+                updatedEntry?.optString("name")?.takeIf { it.isNotBlank() }?.let { put("name", it) }
+            }
+            val debrief = updatedEntry?.optJSONObject("debrief")
+            if (debrief != null) {
+                for (key in listOf("effort", "outcome", "discomfort", "note")) {
+                    if (debrief.has(key) && !debrief.isNull(key)) {
+                        meta.put(key, debrief.get(key))
+                    } else {
+                        meta.remove(key)
+                    }
+                }
+            }
+            savePendingRideMeta(id, meta)
+        }
     }
 
     /** Merges synced Form Endurance cloud activities with any locally recorded pending rides. */
@@ -247,11 +289,45 @@ class LocalStore(context: Context) {
         return f
     }
 
+    fun savePendingRideMeta(rideId: String, meta: JSONObject) {
+        val f = File(ridesDir, "${safeFileKey(rideId)}.meta.json")
+        f.writeText(meta.toString())
+    }
+
+    fun loadPendingRideMeta(rideId: String): JSONObject? {
+        val f = File(ridesDir, "${safeFileKey(rideId)}.meta.json")
+        if (!f.exists()) return null
+        return runCatching { JSONObject(f.readText()) }.getOrNull()
+    }
+
     fun listPendingFits(): List<File> =
         ridesDir.listFiles { f -> f.extension == "fit" }?.sortedBy { it.name } ?: emptyList()
 
-    fun deletePendingFit(rideId: String): Boolean =
-        File(ridesDir, "$rideId.fit").delete()
+    fun deletePendingFit(rideId: String): Boolean {
+        File(ridesDir, "${safeFileKey(rideId)}.meta.json").delete()
+        return File(ridesDir, "$rideId.fit").delete()
+    }
+
+    fun saveActivityDetail(id: String, detail: JSONObject) {
+        if (id.isBlank()) return
+        val f = File(detailsDir, "${safeFileKey(id)}.json")
+        f.writeText(detail.toString())
+    }
+
+    fun loadActivityDetail(id: String): JSONObject? {
+        if (id.isBlank()) return null
+        val f = File(detailsDir, "${safeFileKey(id)}.json")
+        if (!f.exists()) return null
+        return runCatching { JSONObject(f.readText()) }.getOrNull()
+    }
+
+    fun deleteActivityDetail(id: String) {
+        if (id.isBlank()) return
+        File(detailsDir, "${safeFileKey(id)}.json").delete()
+    }
+
+    private fun safeFileKey(id: String): String =
+        id.replace(Regex("[^a-zA-Z0-9_-]"), "_")
 
     fun getPairedAddress(key: String): String? = prefs.getString("ble_$key", null)
     fun setPairedAddress(key: String, address: String?) {

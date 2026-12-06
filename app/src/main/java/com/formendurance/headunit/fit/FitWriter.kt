@@ -346,17 +346,30 @@ object FitWriter {
                 is Number -> v.toLong()
                 else -> f.type.invalid
             }
+            val bounded = when (f.type.size) {
+                1 -> if (raw < 0L || raw > 0xFFL) f.type.invalid else raw
+                2 -> if (f.type.signed) {
+                    if (raw < -0x8000L || raw > 0x7FFFL) f.type.invalid else raw
+                } else {
+                    if (raw < 0L || raw > 0xFFFFL) f.type.invalid else raw
+                }
+                else -> if (f.type.signed) {
+                    if (raw < -0x80000000L || raw > 0x7FFFFFFFL) f.type.invalid else raw
+                } else {
+                    if (raw < 0L || raw > 0xFFFFFFFFL) f.type.invalid else raw
+                }
+            }
             when (f.type.size) {
-                1 -> out.write((raw and 0xFF).toInt())
+                1 -> out.write((bounded and 0xFF).toInt())
                 2 -> {
-                    out.write((raw and 0xFF).toInt())
-                    out.write(((raw shr 8) and 0xFF).toInt())
+                    out.write((bounded and 0xFF).toInt())
+                    out.write(((bounded shr 8) and 0xFF).toInt())
                 }
                 4 -> {
-                    out.write((raw and 0xFF).toInt())
-                    out.write(((raw shr 8) and 0xFF).toInt())
-                    out.write(((raw shr 16) and 0xFF).toInt())
-                    out.write(((raw shr 24) and 0xFF).toInt())
+                    out.write((bounded and 0xFF).toInt())
+                    out.write(((bounded shr 8) and 0xFF).toInt())
+                    out.write(((bounded shr 16) and 0xFF).toInt())
+                    out.write(((bounded shr 24) and 0xFF).toInt())
                 }
             }
         }

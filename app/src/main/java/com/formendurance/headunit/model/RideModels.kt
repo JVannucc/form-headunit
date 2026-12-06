@@ -71,6 +71,52 @@ data class FinishedRide(
     val totals: RideTotals
 )
 
+/** Post-ride subjective feedback matching Form WorkoutDebrief fields. */
+data class RideDebrief(
+    val effort: Int? = null,         // 1..10 (RPE)
+    val outcome: String? = null,     // completed | too_hard | time_limited | device_issue | changed | stopped
+    val discomfort: Boolean? = null, // true | false | null
+    val note: String? = null
+) {
+    fun hasAnyFeedback(): Boolean =
+        effort != null || !outcome.isNullOrBlank() || discomfort != null || !note.isNullOrBlank()
+
+    fun toJson(): org.json.JSONObject = org.json.JSONObject().apply {
+        effort?.let { put("effort", it.coerceIn(1, 10)) }
+        outcome?.takeIf { it in VALID_OUTCOMES }?.let { put("outcome", it) }
+        discomfort?.let { put("discomfort", it) }
+        note?.trim()?.takeIf { it.isNotEmpty() }?.let { put("note", it.take(1000)) }
+    }
+
+    companion object {
+        val VALID_OUTCOMES = setOf(
+            "completed", "too_hard", "time_limited", "device_issue", "changed", "stopped"
+        )
+
+        fun fromJson(o: org.json.JSONObject?): RideDebrief? {
+            if (o == null) return null
+            val effort = if (o.has("effort") && !o.isNull("effort")) {
+                o.optInt("effort", -1).takeIf { it in 1..10 }
+            } else null
+            val outcome = o.optString("outcome", "").trim().takeIf { it in VALID_OUTCOMES }
+            val discomfort = if (o.has("discomfort") && !o.isNull("discomfort")) o.optBoolean("discomfort") else null
+            val note = if (o.has("note") && !o.isNull("note")) {
+                o.optString("note", "").trim().takeIf { it.isNotEmpty() }?.take(1000)
+            } else null
+            val d = RideDebrief(effort = effort, outcome = outcome, discomfort = discomfort, note = note)
+            return if (d.hasAnyFeedback()) d else null
+        }
+    }
+}
+
+/** Preview snapshot for the Post-Ride Summary & Check-In screen before saving or discarding. */
+data class PendingRideSummary(
+    val startedAtMs: Long,
+    val defaultName: String,
+    val totals: RideTotals,
+    val laps: List<RideLap>
+)
+
 data class RadarTarget(
     val distanceMeters: Int,
     val speedKmh: Int,

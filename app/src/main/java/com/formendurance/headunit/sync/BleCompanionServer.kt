@@ -348,7 +348,7 @@ class BleCompanionServer(
                     }
                     onStatusChanged("OTA Updating 0%")
                 } else {
-                    rxBuffer = ByteArrayOutputStream(rxExpectedLen.coerceIn(64, 512 * 1024))
+                    rxBuffer = ByteArrayOutputStream(rxExpectedLen.coerceIn(64, 1024 * 1024))
                     if (frame.size > 9) rxBuffer.write(frame, 9, frame.size - 9)
                     onStatusChanged("Syncing workouts…")
                 }
@@ -437,6 +437,20 @@ class BleCompanionServer(
                 val list = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
                 store.mergeCloudRideHistory(list)
             }
+            root.optJSONObject("activityDetails")?.let { detailsMap ->
+                val keys = detailsMap.keys()
+                while (keys.hasNext()) {
+                    val actId = keys.next()
+                    val detailObj = detailsMap.optJSONObject(actId) ?: continue
+                    store.saveActivityDetail(actId, detailObj)
+                    val ascent = detailObj.optInt("ascentM", 0)
+                    if (ascent > 0) {
+                        store.updateRideHistoryEntry(actId) { row ->
+                            if (row.optInt("ascentM", 0) <= 0) row.put("ascentM", ascent)
+                        }
+                    }
+                }
+            }
             handler.post { onWorkoutsUpdated() }
             val mergedArr = JSONArray().apply { store.loadSavedDevices().forEach { put(it.toJson()) } }
             val profilesArr = JSONArray().apply { store.loadComputerProfiles().forEach { put(it.toJson()) } }
@@ -470,13 +484,24 @@ class BleCompanionServer(
             cmd == "LIST_RIDES" -> {
                 val rides = JSONArray()
                 store.listPendingFits().forEach { f ->
-                    rides.put(JSONObject().put("id", f.nameWithoutExtension).put("bytes", f.length()))
+                    val id = f.nameWithoutExtension
+                    rides.put(
+                        JSONObject()
+                            .put("id", id)
+                            .put("bytes", f.length())
+                            .put("hasMeta", store.loadPendingRideMeta(id) != null)
+                    )
                 }
                 sendResp(device, JSONObject().put("ok", true).put("rides", rides))
             }
             cmd == "GET_PROFILES" -> {
                 val profilesArr = JSONArray().apply { store.loadComputerProfiles().forEach { put(it.toJson()) } }
                 streamBytesToPhone(device, profilesArr.toString().toByteArray(Charsets.UTF_8))
+            }
+            cmd.startsWith("GET_RIDE_META:") -> {
+                val id = cmd.removePrefix("GET_RIDE_META:").trim()
+                val meta = store.loadPendingRideMeta(id) ?: JSONObject()
+                streamBytesToPhone(device, meta.toString().toByteArray(Charsets.UTF_8))
             }
             cmd.startsWith("GET_RIDE:") -> {
                 val id = cmd.removePrefix("GET_RIDE:").trim()

@@ -39,6 +39,7 @@ import com.formendurance.headunit.model.ComputerPageSpec
 import com.formendurance.headunit.model.FieldCatalog
 import com.formendurance.headunit.model.FieldFormatter
 import com.formendurance.headunit.model.LiveRideSnapshot
+import com.formendurance.headunit.model.RideDebrief
 import com.formendurance.headunit.model.SyncedComputerProfile
 import com.formendurance.headunit.model.SyncedWorkout
 import com.formendurance.headunit.sensors.RadarLightMode
@@ -88,6 +89,7 @@ class HeadUnitActivity : AppCompatActivity() {
     private var ridePage = 0
     private var showingTrainerRemote = false
     private var showingDjiSheet = false
+    private var showingPostRideSummary = false
     private var currentMainTab = "overview"
     private var lastTrainerSnap = TrainerRemoteSnapshot()
 
@@ -132,6 +134,7 @@ class HeadUnitActivity : AppCompatActivity() {
     private lateinit var mainCol: LinearLayout
     private lateinit var homeView: LinearLayout
     private lateinit var rideView: LinearLayout
+    private lateinit var postRideSummaryView: PostRideSummaryView
     private lateinit var activitiesView: ActivitiesScreenView
     private lateinit var screensView: ScreensEditorView
     private lateinit var sensorsView: SensorsScreenView
@@ -342,6 +345,7 @@ class HeadUnitActivity : AppCompatActivity() {
         when {
             quickDrawerOpen -> setQuickDrawerOpen(false)
             showingDjiSheet -> toggleDjiSheet(false)
+            showingPostRideSummary -> showRideScreen()
             screensView.visibility == View.VISIBLE && screensView.dismissSheets() -> Unit
             screensView.visibility == View.VISIBLE && returnToRideAfterEdit -> {
                 returnToRideAfterEdit = false
@@ -640,6 +644,7 @@ class HeadUnitActivity : AppCompatActivity() {
 
         buildHomeView()
         buildRideView()
+        buildPostRideSummaryView()
         buildModularTabViews()
         buildTrainerRemoteView()
         buildDjiSheetView()
@@ -648,6 +653,7 @@ class HeadUnitActivity : AppCompatActivity() {
 
         contentHost.addView(homeView)
         contentHost.addView(rideView)
+        contentHost.addView(postRideSummaryView)
         contentHost.addView(activitiesView)
         contentHost.addView(screensView)
         contentHost.addView(sensorsView)
@@ -655,6 +661,7 @@ class HeadUnitActivity : AppCompatActivity() {
         contentHost.addView(djiSheetView)
 
         rideView.visibility = View.GONE
+        postRideSummaryView.visibility = View.GONE
         activitiesView.visibility = View.GONE
         screensView.visibility = View.GONE
         sensorsView.visibility = View.GONE
@@ -685,12 +692,46 @@ class HeadUnitActivity : AppCompatActivity() {
         selectMainTab("overview")
     }
 
+    private fun buildPostRideSummaryView() {
+        postRideSummaryView = PostRideSummaryView(
+            context = this,
+            onKeepRiding = { showRideScreen() },
+            onSaveRide = { name, debrief ->
+                showingPostRideSummary = false
+                if (liveTrackEnabled) companionServer.sendLiveTrackEvent(JSONObject().put("type", "LIVE_END"))
+                recorder?.finishAndSaveRide(name, debrief)
+                refreshHomeWorkout()
+                refreshActivitiesView()
+                selectMainTab("activities")
+            },
+            onDiscardRide = {
+                showingPostRideSummary = false
+                if (liveTrackEnabled) companionServer.sendLiveTrackEvent(JSONObject().put("type", "LIVE_END"))
+                recorder?.discardRide()
+                showHomeScreen()
+            }
+        ).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+    }
+
     private fun buildModularTabViews() {
         activitiesView = ActivitiesScreenView(
             context = this,
             onDeleteRide = { rideId ->
                 store.deleteRideHistory(rideId)
                 refreshHomeWorkout()
+                refreshActivitiesView()
+            },
+            loadActivityDetail = { rideId -> store.loadActivityDetail(rideId) },
+            onUpdateDebrief = { rideId, debrief ->
+                store.updateRideHistoryEntry(rideId) { entry ->
+                    if (debrief.hasAnyFeedback()) entry.put("debrief", debrief.toJson())
+                    else entry.remove("debrief")
+                }
                 refreshActivitiesView()
             }
         ).apply {
@@ -943,6 +984,7 @@ class HeadUnitActivity : AppCompatActivity() {
         currentMainTab = tab
         showingTrainerRemote = false
         showingDjiSheet = false
+        showingPostRideSummary = false
         updateKeepScreenOn()
         setQuickDrawerOpen(false)
         setScreenGround(FormTheme.GROUND)
@@ -957,6 +999,7 @@ class HeadUnitActivity : AppCompatActivity() {
         screensView.visibility = if (tab == "screens") View.VISIBLE else View.GONE
         sensorsView.visibility = if (tab == "sensors") View.VISIBLE else View.GONE
         rideView.visibility = View.GONE
+        postRideSummaryView.visibility = View.GONE
         trainerView.visibility = View.GONE
         djiSheetView.visibility = View.GONE
 
@@ -1369,9 +1412,7 @@ class HeadUnitActivity : AppCompatActivity() {
 
         rideLeftBtn = makeRideKey("Lap", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
             if (currentSnap.isPaused) {
-                if (liveTrackEnabled) companionServer.sendLiveTrackEvent(JSONObject().put("type", "LIVE_END"))
-                recorder?.finishAndSaveRide()
-                showHomeScreen()
+                showPostRideSummary()
             } else {
                 recorder?.markManualLap()
             }
@@ -2276,7 +2317,7 @@ class HeadUnitActivity : AppCompatActivity() {
         stopSensorsScan()
         showingTrainerRemote = false
         showingDjiSheet = false
-        updateKeepScreenOn()
+        showingPostRideSummary = false
         updateKeepScreenOn()
         setQuickDrawerOpen(false)
         setScreenGround(FormTheme.OLED_BLACK)
@@ -2286,6 +2327,7 @@ class HeadUnitActivity : AppCompatActivity() {
         rideZoneBar.visibility = View.VISIBLE
 
         homeView.visibility = View.GONE
+        postRideSummaryView.visibility = View.GONE
         activitiesView.visibility = View.GONE
         screensView.visibility = View.GONE
         sensorsView.visibility = View.GONE
@@ -2298,6 +2340,35 @@ class HeadUnitActivity : AppCompatActivity() {
         renderStatusBar()
         updateDrawerState()
         if (currentSnap.isRecording) bindDynamicCells(currentSnap)
+    }
+
+    private fun showPostRideSummary() {
+        val preview = recorder?.buildFinishPreview() ?: return
+        stopSensorsScan()
+        showingTrainerRemote = false
+        showingDjiSheet = false
+        showingPostRideSummary = true
+        updateKeepScreenOn()
+        setQuickDrawerOpen(false)
+        setScreenGround(FormTheme.GROUND)
+        topBar.setPadding(dp(16), 0, dp(16), 0)
+        contentHost.setPadding(dp(16), 0, dp(16), 0)
+        rideZoneBar.visibility = View.GONE
+        climbBannerText.visibility = View.GONE
+        climbProView.visibility = View.GONE
+
+        homeView.visibility = View.GONE
+        rideView.visibility = View.GONE
+        activitiesView.visibility = View.GONE
+        screensView.visibility = View.GONE
+        sensorsView.visibility = View.GONE
+        trainerView.visibility = View.GONE
+        djiSheetView.visibility = View.GONE
+        bottomNavBar.visibility = View.GONE
+
+        postRideSummaryView.bind(preview)
+        postRideSummaryView.visibility = View.VISIBLE
+        renderStatusBar()
     }
 
     private fun showHomeScreen() {
@@ -2500,7 +2571,7 @@ class HeadUnitActivity : AppCompatActivity() {
 
         // Update minimal gloved bottom bar for Recording vs Paused state
         if (s.isPaused) {
-            rideLeftBtn.text = "Save"
+            rideLeftBtn.text = "Finish"
             rideLeftBtn.setTextColor(FormTheme.SUCCESS_TEXT)
             rideLeftBtn.background = keyBg(FormTheme.SUCCESS_BG, FormTheme.SUCCESS_BORDER, radiusDp = 10)
             rideRightBtn.text = "Resume"

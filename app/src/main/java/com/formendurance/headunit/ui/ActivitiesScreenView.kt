@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
@@ -14,6 +15,7 @@ import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
@@ -23,11 +25,15 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.formendurance.headunit.model.RideDebrief
+import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.cos
+import kotlin.math.roundToInt
 
 /**
  * 1:1 native Steel replica of Form Mobile's Activities list (TrainingScreen.tsx)
@@ -36,11 +42,15 @@ import java.util.Locale
  *  - Pill search box + horizontal sport filter chips (All, Ride, Run, Swim, Gym, Walk, Other)
  *  - Single unified #0E141A grouped card (20dp outer corners, 1dp hairlines between rows)
  *  - 44dp sport icon tile + Type · Date label + Title + Distance · Duration + Forward chevron
- *  - Detail view with cycling hero banner, primary LOAD/TIME/AVG HR card, secondary metrics, & 2-tap delete
+ *  - Detail view with cycling hero banner, Summary | Graphs | Splits segmented tabs,
+ *    LOAD/TIME/AVG HR cards, How it felt debrief view/editor, Route Map, Power/HR Zones,
+ *    interactive touch-scrubbed Activity Traces, Splits effort bars, & 2-tap delete
  */
 class ActivitiesScreenView(
     context: Context,
-    private val onDeleteRide: (rideId: String) -> Unit
+    private val onDeleteRide: (rideId: String) -> Unit,
+    private val loadActivityDetail: (rideId: String) -> JSONObject?,
+    private val onUpdateDebrief: (rideId: String, debrief: RideDebrief) -> Unit
 ) : FrameLayout(context) {
 
     private enum class SportFilter(val key: String, val label: String) {
@@ -53,11 +63,19 @@ class ActivitiesScreenView(
         OTHER("other", "Other")
     }
 
+    private enum class DetailTab(val label: String) {
+        SUMMARY("Summary"),
+        GRAPHS("Graphs"),
+        SPLITS("Splits")
+    }
+
     private enum class GlyphKind { RIDER, RUN, SWIM, BARBELL, WALK, HEART, SEARCH, CHEVRON, BACK }
 
     private var allEntries: List<JSONObject> = emptyList()
     private var pendingRideIds: Set<String> = emptySet()
     private var selectedRide: JSONObject? = null
+    private var activeDetailTab: DetailTab = DetailTab.SUMMARY
+    private var editingDebrief = false
     private var armedDeleteId: String? = null
     private var activeFilter: SportFilter = SportFilter.ALL
     private var searchQuery: String = ""
@@ -268,6 +286,8 @@ class ActivitiesScreenView(
 
     private fun openDetail(entry: JSONObject) {
         selectedRide = entry
+        activeDetailTab = DetailTab.SUMMARY
+        editingDebrief = false
         armedDeleteId = null
         renderDetail(entry)
         listScroll.visibility = View.GONE
@@ -447,13 +467,16 @@ class ActivitiesScreenView(
 
         val id = e.optString("id")
         val isPending = id in pendingRideIds
+        val isLocalRide = id.startsWith("ride_") || isPending
+        val detail = loadActivityDetail(id)
+
         val type = e.optString("type", "Ride").ifBlank { "Ride" }
         val name = e.optString("name", "Ride").ifBlank { "Ride" }
         val heroDay = formatActivityDate(e, heroDateFmt)
 
         val distKm = e.optDouble("distanceKm", 0.0)
         val movingSec = e.optInt("movingSec", 0)
-        val ascentM = e.optInt("ascentM", 0)
+        val ascentM = e.optInt("ascentM", 0).takeIf { it > 0 } ?: detail?.optInt("ascentM", 0)?.takeIf { it > 0 } ?: 0
         val avgKmh = if (movingSec > 0 && distKm > 0.0) distKm / (movingSec / 3600.0) else 0.0
         val npVal = e.optInt("np", 0).takeIf { it > 0 }
         val avgPwrVal = e.optInt("avgPower", 0).takeIf { it > 0 }
@@ -527,6 +550,78 @@ class ActivitiesScreenView(
         detailBody.addView(heroBanner)
         detailBody.addView(spacer(dp(12)))
 
+        // Segmented Control: Summary | Graphs | Splits (exact mirror of ActivityDetailView)
+        detailBody.addView(buildDetailSegmentedControl(e))
+        detailBody.addView(spacer(dp(14)))
+
+        when (activeDetailTab) {
+            DetailTab.SUMMARY -> renderDetailSummaryTab(
+                e = e,
+                id = id,
+                isLocalRide = isLocalRide,
+                detail = detail,
+                movingSec = movingSec,
+                ascentM = ascentM,
+                avgKmh = avgKmh,
+                npVal = npVal,
+                avgPwrVal = avgPwrVal,
+                tssVal = tssVal,
+                avgHrVal = avgHrVal,
+                intensityPct = intensityPct,
+                computedWorkKj = computedWorkKj
+            )
+            DetailTab.GRAPHS -> renderDetailGraphsTab(type, detail)
+            DetailTab.SPLITS -> renderDetailSplitsTab(type, detail)
+        }
+    }
+
+    private fun buildDetailSegmentedControl(e: JSONObject): LinearLayout {
+        val track = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = FormTheme.surfaceDrawable(context, FormTheme.PANEL, FormTheme.LINE, 999f, 1f)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        DetailTab.values().forEach { tab ->
+            val selected = tab == activeDetailTab
+            val btn = TextView(context).apply {
+                text = tab.label
+                textSize = 12.5f
+                typeface = if (selected) FormTheme.fontBold else FormTheme.fontSemiBold
+                setTextColor(if (selected) FormTheme.BLACK else FormTheme.MUTED)
+                gravity = Gravity.CENTER
+                minimumHeight = dp(38)
+                background = if (selected) {
+                    FormTheme.surfaceDrawable(context, FormTheme.WHITE, null, 999f, 0f)
+                } else null
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    if (activeDetailTab != tab) {
+                        activeDetailTab = tab
+                        renderDetail(e)
+                    }
+                }
+            }
+            track.addView(btn, LinearLayout.LayoutParams(0, dp(38), 1f))
+        }
+        return track
+    }
+
+    private fun renderDetailSummaryTab(
+        e: JSONObject,
+        id: String,
+        isLocalRide: Boolean,
+        detail: JSONObject?,
+        movingSec: Int,
+        ascentM: Int,
+        avgKmh: Double,
+        npVal: Int?,
+        avgPwrVal: Int?,
+        tssVal: Int?,
+        avgHrVal: Int?,
+        intensityPct: Double?,
+        computedWorkKj: Int?
+    ) {
         // Primary 3-column metrics card (LOAD / TIME / AVG HR — exact match to App.tsx line 3229)
         detailBody.addView(
             buildThreeMetricCard(
@@ -556,6 +651,32 @@ class ActivitiesScreenView(
         if (extra.isNotEmpty()) {
             detailBody.addView(spacer(dp(12)))
             detailBody.addView(buildThreeMetricCard(extra))
+        }
+
+        // How it felt / Debrief card
+        val existingDebrief = RideDebrief.fromJson(detail?.optJSONObject("debrief") ?: e.optJSONObject("debrief"))
+        if (existingDebrief != null || isLocalRide) {
+            detailBody.addView(spacer(dp(12)))
+            detailBody.addView(buildDebriefSummaryCard(e, id, isLocalRide, existingDebrief))
+        }
+
+        // Route map card
+        val routePts = parseRoutePoints(detail?.optJSONArray("route"))
+        if (routePts.size >= 2) {
+            detailBody.addView(spacer(dp(12)))
+            detailBody.addView(buildRouteCard(routePts))
+        }
+
+        // Zones cards (matching ActivityMetrics.tsx)
+        val zonesArr = detail?.optJSONArray("zones")
+        if (zonesArr != null && zonesArr.length() > 0) {
+            for (zi in 0 until zonesArr.length()) {
+                val zObj = zonesArr.optJSONObject(zi) ?: continue
+                val rows = zObj.optJSONArray("zones") ?: continue
+                if (rows.length() == 0) continue
+                detailBody.addView(spacer(dp(12)))
+                detailBody.addView(buildZoneCard(zObj, rows))
+            }
         }
 
         detailBody.addView(spacer(dp(18)))
@@ -591,6 +712,945 @@ class ActivitiesScreenView(
             }
         }
         detailBody.addView(deleteBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)))
+    }
+
+    private fun buildDebriefSummaryCard(
+        e: JSONObject,
+        id: String,
+        isLocalRide: Boolean,
+        debrief: RideDebrief?
+    ): LinearLayout {
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = FormTheme.surfaceDrawable(context, FormTheme.PANEL, FormTheme.LINE, 16f, 1f)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+        }
+
+        if (editingDebrief) {
+            val editor = DebriefEditorPanel(context).apply {
+                background = null
+                setPadding(0, 0, 0, 0)
+                setDebrief(debrief)
+            }
+            card.addView(editor)
+            card.addView(spacer(dp(12)))
+            val btnRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+            val cancelBtn = Button(context).apply {
+                text = "Cancel"
+                isAllCaps = false
+                stateListAnimator = null
+                textSize = 13.5f
+                typeface = FormTheme.fontSemiBold
+                setTextColor(FormTheme.INK)
+                background = FormTheme.surfaceDrawable(context, FormTheme.BTN_BG, FormTheme.BTN_BORDER, 12f, 1f)
+                minHeight = dp(44)
+                minimumHeight = dp(44)
+                setOnClickListener {
+                    editingDebrief = false
+                    renderDetail(e)
+                }
+            }
+            val saveBtn = Button(context).apply {
+                text = "Save"
+                isAllCaps = false
+                stateListAnimator = null
+                textSize = 13.5f
+                typeface = FormTheme.fontBold
+                setTextColor(FormTheme.BLACK)
+                background = FormTheme.surfaceDrawable(context, FormTheme.WHITE, FormTheme.WHITE, 12f, 0f)
+                minHeight = dp(44)
+                minimumHeight = dp(44)
+                setOnClickListener {
+                    editingDebrief = false
+                    onUpdateDebrief(id, editor.readDebrief())
+                }
+            }
+            btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(44), 1f))
+            btnRow.addView(spacer(dp(8)))
+            btnRow.addView(saveBtn, LinearLayout.LayoutParams(0, dp(44), 1f))
+            card.addView(btnRow)
+            return card
+        }
+
+        val headRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        headRow.addView(
+            TextView(context).apply {
+                text = "HOW IT FELT"
+                setTextColor(FormTheme.MUTED)
+                textSize = 10f
+                letterSpacing = 0.12f
+                typeface = FormTheme.fontBold
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        if (isLocalRide) {
+            headRow.addView(
+                TextView(context).apply {
+                    text = if (debrief == null) "Add" else "Edit"
+                    setTextColor(FormTheme.DOT_ACCENT)
+                    textSize = 12.5f
+                    typeface = FormTheme.fontSemiBold
+                    setPadding(dp(8), dp(2), dp(2), dp(2))
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        editingDebrief = true
+                        renderDetail(e)
+                    }
+                }
+            )
+        }
+        card.addView(headRow)
+
+        if (debrief == null) {
+            card.addView(spacer(dp(6)))
+            card.addView(
+                TextView(context).apply {
+                    text = "No rating recorded yet. Tap Add to log effort and notes."
+                    setTextColor(FormTheme.DIM)
+                    textSize = 12.5f
+                    typeface = FormTheme.fontRegular
+                }
+            )
+            return card
+        }
+
+        card.addView(spacer(dp(8)))
+        val badges = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        debrief.effort?.let { eff ->
+            badges.addView(
+                TextView(context).apply {
+                    text = "EFFORT $eff/10"
+                    setTextColor(FormTheme.BLACK)
+                    textSize = 10.5f
+                    letterSpacing = 0.06f
+                    typeface = FormTheme.fontBold
+                    background = FormTheme.surfaceDrawable(context, FormTheme.WHITE, null, 999f, 0f)
+                    setPadding(dp(9), dp(4), dp(9), dp(4))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(8) }
+                }
+            )
+        }
+        debrief.outcome?.let { out ->
+            badges.addView(
+                TextView(context).apply {
+                    text = DebriefEditorPanel.outcomeLabel(out)
+                    setTextColor(FormTheme.INK)
+                    textSize = 13f
+                    typeface = FormTheme.fontSemiBold
+                }
+            )
+        }
+        card.addView(badges)
+
+        debrief.discomfort?.let { hasDisc ->
+            card.addView(spacer(dp(6)))
+            card.addView(
+                TextView(context).apply {
+                    text = if (hasDisc) "Discomfort reported" else "No discomfort"
+                    setTextColor(if (hasDisc) FormTheme.DANGER_TEXT else FormTheme.SUCCESS_TEXT)
+                    textSize = 12f
+                    typeface = FormTheme.fontMedium
+                }
+            )
+        }
+
+        debrief.note?.let { n ->
+            card.addView(spacer(dp(6)))
+            card.addView(
+                TextView(context).apply {
+                    text = n
+                    setTextColor(FormTheme.MUTED)
+                    textSize = 13f
+                    typeface = FormTheme.fontRegular
+                }
+            )
+        }
+
+        return card
+    }
+
+    private fun buildRouteCard(points: List<Pair<Double, Double>>): LinearLayout {
+        return LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = FormTheme.surfaceDrawable(context, FormTheme.PANEL, FormTheme.LINE, 16f, 1f)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            addView(
+                TextView(context).apply {
+                    text = "ROUTE"
+                    setTextColor(FormTheme.MUTED)
+                    textSize = 10f
+                    letterSpacing = 0.12f
+                    typeface = FormTheme.fontBold
+                }
+            )
+            addView(spacer(dp(10)))
+            addView(
+                RoutePreviewView(context, points).apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(164))
+                }
+            )
+        }
+    }
+
+    private fun buildZoneCard(zoneObj: JSONObject, rows: JSONArray): LinearLayout {
+        val zoneColors = intArrayOf(
+            Color.parseColor("#42B77D"),
+            Color.parseColor("#9AC460"),
+            Color.parseColor("#E4BC58"),
+            Color.parseColor("#EC8B50"),
+            Color.parseColor("#E45E60")
+        )
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = FormTheme.surfaceDrawable(context, FormTheme.PANEL, FormTheme.LINE, 16f, 1f)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+        }
+        val title = zoneObj.optString("name", "Zones")
+        val source = zoneObj.optString("source", "")
+        val unit = zoneObj.optString("unit", "")
+
+        card.addView(
+            TextView(context).apply {
+                text = "$title zones"
+                setTextColor(FormTheme.INK)
+                textSize = 16f
+                letterSpacing = -0.02f
+                typeface = FormTheme.fontBold
+            }
+        )
+        if (source.isNotEmpty()) {
+            card.addView(
+                TextView(context).apply {
+                    text = source
+                    setTextColor(FormTheme.MUTED)
+                    textSize = 11f
+                    typeface = FormTheme.fontRegular
+                    setPadding(0, dp(2), 0, 0)
+                }
+            )
+        }
+        card.addView(spacer(dp(12)))
+
+        val count = rows.length()
+        val parsed = (0 until count).mapNotNull { idx ->
+            val r = rows.optJSONObject(idx) ?: return@mapNotNull null
+            Triple(
+                r.optString("name", "Z${idx + 1}"),
+                if (r.has("upper") && !r.isNull("upper")) r.optInt("upper") else null,
+                r.optInt("seconds", 0) to r.optInt("percent", 0)
+            )
+        }
+
+        // Exact mirror of ActivityMetrics.tsx: highest zone first (Z5 down to Z1)
+        for (idx in parsed.indices.reversed()) {
+            val (zName, upper, statsPair) = parsed[idx]
+            val (secs, pct) = statsPair
+            val colorIdx = if (count <= 1) 0 else ((idx * (zoneColors.size - 1).toDouble()) / (count - 1)).roundToInt()
+            val barColor = zoneColors[colorIdx.coerceIn(0, zoneColors.lastIndex)]
+
+            val boundsText = when {
+                upper != null && idx == 0 -> "≤ $upper $unit".trim()
+                upper == null && idx > 0 && parsed[idx - 1].second != null -> "> ${parsed[idx - 1].second} $unit".trim()
+                upper != null && idx > 0 && parsed[idx - 1].second != null -> {
+                    val prev = parsed[idx - 1].second!!
+                    if (unit == "% FTP") ">$prev–$upper $unit" else "${prev + 1}–$upper $unit"
+                }
+                upper != null -> "≤ $upper $unit".trim()
+                else -> ""
+            }
+
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(5), 0, dp(5))
+            }
+            val leftCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(dp(84), LinearLayout.LayoutParams.WRAP_CONTENT)
+            }
+            leftCol.addView(
+                TextView(context).apply {
+                    text = zName
+                    setTextColor(FormTheme.INK)
+                    textSize = 12f
+                    typeface = FormTheme.fontBold
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+            )
+            if (boundsText.isNotEmpty()) {
+                leftCol.addView(
+                    TextView(context).apply {
+                        text = boundsText
+                        setTextColor(FormTheme.MUTED)
+                        textSize = 9.5f
+                        typeface = FormTheme.fontRegular
+                        maxLines = 1
+                    }
+                )
+            }
+            row.addView(leftCol)
+
+            val track = FrameLayout(context).apply {
+                background = FormTheme.surfaceDrawable(context, FormTheme.ELEVATED, null, 999f, 0f)
+                layoutParams = LinearLayout.LayoutParams(0, dp(8), 1f).apply {
+                    marginStart = dp(8)
+                    marginEnd = dp(8)
+                }
+            }
+            val fillFrac = (pct.coerceIn(0, 100) / 100f)
+            if (fillFrac > 0f) {
+                val fillView = View(context).apply {
+                    background = FormTheme.surfaceDrawable(context, barColor, null, 999f, 0f)
+                }
+                track.addView(fillView)
+                track.post {
+                    val w = track.width
+                    if (w > 0) {
+                        fillView.layoutParams = FrameLayout.LayoutParams((w * fillFrac).toInt().coerceAtLeast(dp(6)), dp(8))
+                    }
+                }
+            }
+            row.addView(track)
+
+            row.addView(
+                TextView(context).apply {
+                    text = "${formatClockShort(secs)}  ${pct}%"
+                    setTextColor(FormTheme.INK)
+                    textSize = 11.5f
+                    typeface = FormTheme.fontSemiBold
+                    fontFeatureSettings = "tnum"
+                    gravity = Gravity.END
+                    layoutParams = LinearLayout.LayoutParams(dp(72), LinearLayout.LayoutParams.WRAP_CONTENT)
+                }
+            )
+            card.addView(row)
+        }
+        return card
+    }
+
+    // ── GRAPHS TAB (matching ActivityTraces.tsx in form-mobile) ──
+
+    private data class TraceChartSpec(
+        val key: String,
+        val label: String,
+        val unit: String,
+        val color: Int,
+        val precision: Int,
+        val inverted: Boolean,
+        val format: String? = null
+    )
+
+    private fun renderDetailGraphsTab(type: String, detail: JSONObject?) {
+        val streamsObj = detail?.optJSONObject("streams")
+        val paceMode = detail?.optString("paceMode")?.takeIf { it.isNotBlank() }
+            ?: if (type.lowercase(Locale.US).contains("swim")) "swim"
+            else if (type.lowercase(Locale.US).contains("run") || type.lowercase(Locale.US).contains("walk")) "run"
+            else "speed"
+
+        val candidates = listOf(
+            TraceChartSpec("heartRate", "Heart rate", "bpm", Color.parseColor("#F58E67"), 0, false),
+            TraceChartSpec("power", "Power", "W", Color.parseColor("#6E95E7"), 0, false),
+            TraceChartSpec(
+                "pace",
+                if (paceMode == "speed") "Speed" else "Pace",
+                if (paceMode == "speed") "km/h" else if (paceMode == "swim") "/100m" else "/km",
+                Color.parseColor("#63B6AA"),
+                if (paceMode == "speed") 1 else 0,
+                paceMode != "speed",
+                paceMode
+            ),
+            TraceChartSpec("altitude", "Elevation", "m", Color.parseColor("#A78BD7"), 0, false),
+            TraceChartSpec("cadence", "Cadence", if (paceMode == "run") "spm" else "rpm", Color.parseColor("#C28B55"), 0, false),
+            TraceChartSpec("grade", "Grade", "%", Color.parseColor("#D98AAF"), 1, false)
+        )
+
+        val populated = candidates.mapNotNull { spec ->
+            val pts = parseStreamSeries(streamsObj?.optJSONArray(spec.key))
+            if (pts.size >= 2) spec to pts else null
+        }
+
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = FormTheme.surfaceDrawable(context, FormTheme.PANEL, FormTheme.LINE, 16f, 1f)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+        }
+
+        if (populated.isEmpty()) {
+            card.addView(
+                TextView(context).apply {
+                    text = "ACTIVITY ANALYSIS"
+                    setTextColor(FormTheme.MUTED)
+                    textSize = 10f
+                    letterSpacing = 0.12f
+                    typeface = FormTheme.fontBold
+                }
+            )
+            card.addView(spacer(dp(8)))
+            card.addView(
+                TextView(context).apply {
+                    text = "No high-resolution chart data is cached for this session yet. Sync with Form on your phone to load traces."
+                    setTextColor(FormTheme.DIM)
+                    textSize = 13f
+                    typeface = FormTheme.fontRegular
+                }
+            )
+            detailBody.addView(card)
+            return
+        }
+
+        val timelineDuration = populated.maxOf { (_, pts) -> pts.last().first }.coerceAtLeast(1)
+
+        val headRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(
+            TextView(context).apply {
+                text = "ACTIVITY ANALYSIS"
+                setTextColor(FormTheme.MUTED)
+                textSize = 10f
+                letterSpacing = 0.12f
+                typeface = FormTheme.fontBold
+            }
+        )
+        titleCol.addView(
+            TextView(context).apply {
+                text = "${populated.size} ${if (populated.size == 1) "trace" else "traces"} · Drag chart to scrub"
+                setTextColor(FormTheme.DIM)
+                textSize = 11.5f
+                typeface = FormTheme.fontRegular
+                setPadding(0, dp(2), 0, 0)
+            }
+        )
+        headRow.addView(titleCol)
+        card.addView(headRow)
+        card.addView(spacer(dp(12)))
+
+        val traceViews = mutableListOf<ActivityTraceCard>()
+        val broadcastScrub: (Float?) -> Unit = { ratio ->
+            traceViews.forEach { it.setScrubRatio(ratio, timelineDuration) }
+        }
+
+        populated.forEachIndexed { idx, (spec, pts) ->
+            if (idx > 0) card.addView(spacer(dp(12)))
+            val view = ActivityTraceCard(context, spec, pts, timelineDuration, broadcastScrub)
+            traceViews += view
+            card.addView(view)
+        }
+        detailBody.addView(card)
+    }
+
+    // ── SPLITS TAB (matching SplitsCard in form-mobile/App.tsx) ──
+
+    private fun renderDetailSplitsTab(type: String, detail: JSONObject?) {
+        val splitsArr = detail?.optJSONArray("splits")
+        val paceMode = detail?.optString("paceMode")?.takeIf { it.isNotBlank() }
+            ?: if (type.lowercase(Locale.US).contains("swim")) "swim"
+            else if (type.lowercase(Locale.US).contains("run")) "run"
+            else "speed"
+
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = FormTheme.surfaceDrawable(context, FormTheme.PANEL, FormTheme.LINE, 16f, 1f)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+        }
+
+        val splits = (0 until (splitsArr?.length() ?: 0)).mapNotNull { splitsArr?.optJSONObject(it) }
+        if (splits.isEmpty()) {
+            card.addView(
+                TextView(context).apply {
+                    text = "SPLITS"
+                    setTextColor(FormTheme.MUTED)
+                    textSize = 10f
+                    letterSpacing = 0.12f
+                    typeface = FormTheme.fontBold
+                }
+            )
+            card.addView(spacer(dp(8)))
+            card.addView(
+                TextView(context).apply {
+                    text = "No split detail cached for this session."
+                    setTextColor(FormTheme.DIM)
+                    textSize = 13f
+                    typeface = FormTheme.fontRegular
+                }
+            )
+            detailBody.addView(card)
+            return
+        }
+
+        val poweredCount = splits.count { it.has("averagePower") && !it.isNull("averagePower") && it.optDouble("averagePower", 0.0) > 0 }
+        val powered = poweredCount >= 2
+
+        fun effortOf(sp: JSONObject): Double? {
+            if (powered) {
+                val w = sp.optDouble("averagePower", -1.0)
+                return if (w > 0) w else null
+            }
+            val km = sp.optDouble("distanceKm", 0.0)
+            val secs = sp.optDouble("seconds", 0.0)
+            return if (km > 0 && secs > 0) (km * 1000.0) / secs else null
+        }
+
+        val peak = splits.mapNotNull { effortOf(it) }.maxOrNull() ?: 0.0
+
+        val headRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        headRow.addView(
+            TextView(context).apply {
+                text = "SPLITS"
+                setTextColor(FormTheme.MUTED)
+                textSize = 10f
+                letterSpacing = 0.12f
+                typeface = FormTheme.fontBold
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        headRow.addView(
+            TextView(context).apply {
+                text = "${splits.size} ${if (powered) "ON POWER" else "ON PACE"}"
+                setTextColor(FormTheme.DIM)
+                textSize = 10f
+                letterSpacing = 0.08f
+                typeface = FormTheme.fontBold
+            }
+        )
+        card.addView(headRow)
+        card.addView(spacer(dp(10)))
+
+        splits.forEachIndexed { idx, sp ->
+            if (idx > 0) card.addView(spacer(dp(8)))
+            val num = sp.optString("number").ifBlank { (idx + 1).toString() }
+            val secs = sp.optDouble("seconds", 0.0).roundToInt()
+            val km = sp.optDouble("distanceKm", 0.0)
+            val pwr = if (sp.has("averagePower") && !sp.isNull("averagePower")) sp.optInt("averagePower", 0).takeIf { it > 0 } else null
+            val hr = if (sp.has("averageHr") && !sp.isNull("averageHr")) sp.optInt("averageHr", 0).takeIf { it > 0 } else null
+
+            val primary = when {
+                pwr != null -> "$pwr W"
+                km > 0 && secs > 0 && paceMode == "speed" -> String.format(Locale.US, "%.1f km/h", (km / (secs / 3600.0)))
+                km > 0 && secs > 0 -> {
+                    val paceSec = if (paceMode == "swim") secs / (km * 10.0) else secs / km
+                    "${formatClockShort(paceSec.roundToInt())}${if (paceMode == "swim") "/100m" else "/km"}"
+                }
+                else -> "—"
+            }
+            val secParts = mutableListOf<String>()
+            if (secs > 0) secParts += formatClockShort(secs)
+            if (km > 0.01) secParts += String.format(Locale.US, "%.2f km", km)
+            if (hr != null) secParts += "$hr bpm"
+
+            val rowBlock = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+            val topLine = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            topLine.addView(
+                TextView(context).apply {
+                    text = num
+                    setTextColor(FormTheme.DIM)
+                    textSize = 12f
+                    typeface = FormTheme.fontBold
+                    fontFeatureSettings = "tnum"
+                    layoutParams = LinearLayout.LayoutParams(dp(28), LinearLayout.LayoutParams.WRAP_CONTENT)
+                }
+            )
+            topLine.addView(
+                TextView(context).apply {
+                    text = primary
+                    setTextColor(FormTheme.INK)
+                    textSize = 14f
+                    typeface = FormTheme.fontSemiBold
+                    fontFeatureSettings = "tnum"
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+            )
+            topLine.addView(
+                TextView(context).apply {
+                    text = secParts.joinToString(" · ")
+                    setTextColor(FormTheme.MUTED)
+                    textSize = 11.5f
+                    typeface = FormTheme.fontMedium
+                    fontFeatureSettings = "tnum"
+                }
+            )
+            rowBlock.addView(topLine)
+            rowBlock.addView(spacer(dp(5)))
+
+            val effort = effortOf(sp)
+            val frac = if (peak > 0.0 && effort != null) (effort / peak).toFloat().coerceIn(0.06f, 1f) else 0f
+            val track = FrameLayout(context).apply {
+                background = FormTheme.surfaceDrawable(context, FormTheme.ELEVATED, null, 999f, 0f)
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6))
+            }
+            if (frac > 0f) {
+                val fill = View(context).apply {
+                    background = FormTheme.surfaceDrawable(
+                        context,
+                        if (powered) Color.parseColor("#6E95E7") else Color.parseColor("#63B6AA"),
+                        null,
+                        999f,
+                        0f
+                    )
+                }
+                track.addView(fill)
+                track.post {
+                    val w = track.width
+                    if (w > 0) fill.layoutParams = FrameLayout.LayoutParams((w * frac).toInt().coerceAtLeast(dp(6)), dp(6))
+                }
+            }
+            rowBlock.addView(track)
+            card.addView(rowBlock)
+        }
+        detailBody.addView(card)
+    }
+
+    private fun parseRoutePoints(arr: JSONArray?): List<Pair<Double, Double>> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<Pair<Double, Double>>(arr.length())
+        for (i in 0 until arr.length()) {
+            val pair = arr.optJSONArray(i)
+            if (pair != null && pair.length() >= 2) {
+                val lat = pair.optDouble(0, Double.NaN)
+                val lon = pair.optDouble(1, Double.NaN)
+                if (!lat.isNaN() && !lon.isNaN()) out += Pair(lat, lon)
+            } else {
+                val obj = arr.optJSONObject(i)
+                if (obj != null) {
+                    val lat = obj.optDouble("lat", Double.NaN)
+                    val lon = obj.optDouble("lon", Double.NaN)
+                    if (!lat.isNaN() && !lon.isNaN()) out += Pair(lat, lon)
+                }
+            }
+        }
+        return out
+    }
+
+    private fun parseStreamSeries(arr: JSONArray?): List<Pair<Int, Double>> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<Pair<Int, Double>>(arr.length())
+        for (i in 0 until arr.length()) {
+            val pair = arr.optJSONArray(i)
+            if (pair != null && pair.length() >= 2) {
+                val t = pair.optInt(0, -1)
+                val v = pair.optDouble(1, Double.NaN)
+                if (t >= 0 && !v.isNaN()) out += Pair(t, v)
+            } else {
+                val obj = arr.optJSONObject(i)
+                if (obj != null) {
+                    val t = obj.optInt("t", -1)
+                    val v = obj.optDouble("v", Double.NaN)
+                    if (t >= 0 && !v.isNaN()) out += Pair(t, v)
+                }
+            }
+        }
+        return out
+    }
+
+    private fun formatClockShort(sec: Int): String {
+        val s = sec.coerceAtLeast(0)
+        val h = s / 3600
+        val m = (s % 3600) / 60
+        val rem = s % 60
+        return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, rem)
+        else String.format(Locale.US, "%d:%02d", m, rem)
+    }
+
+    private class RoutePreviewView(
+        context: Context,
+        private val points: List<Pair<Double, Double>>
+    ) : View(context) {
+        private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = FormTheme.LINE
+            strokeWidth = 1f
+        }
+        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#3375C69B")
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val routePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = FormTheme.INK
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val startPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = FormTheme.ACCENT }
+        private val endPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = FormTheme.WHITE }
+        private val path = Path()
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f || points.size < 2) return
+            val dp = resources.displayMetrics.density
+
+            canvas.drawColor(Color.parseColor("#0A1016"))
+            canvas.drawLine(0f, h * 0.33f, w, h * 0.33f, gridPaint)
+            canvas.drawLine(0f, h * 0.67f, w, h * 0.67f, gridPaint)
+            canvas.drawLine(w * 0.33f, 0f, w * 0.33f, h, gridPaint)
+            canvas.drawLine(w * 0.67f, 0f, w * 0.67f, h, gridPaint)
+
+            val pad = 16f * dp
+            val minLat = points.minOf { it.first }
+            val maxLat = points.maxOf { it.first }
+            val minLon = points.minOf { it.second }
+            val maxLon = points.maxOf { it.second }
+            val midLatRad = Math.toRadians((minLat + maxLat) * 0.5)
+            val cosLat = cos(midLatRad).coerceAtLeast(0.2)
+            val spanX = ((maxLon - minLon) * cosLat).coerceAtLeast(1e-5)
+            val spanY = (maxLat - minLat).coerceAtLeast(1e-5)
+            val availW = (w - pad * 2f).coerceAtLeast(1f)
+            val availH = (h - pad * 2f).coerceAtLeast(1f)
+            val scale = minOf(availW / spanX.toFloat(), availH / spanY.toFloat())
+            val offsetX = (w - spanX.toFloat() * scale) * 0.5f
+            val offsetY = (h - spanY.toFloat() * scale) * 0.5f
+
+            fun mapX(lon: Double): Float = offsetX + ((lon - minLon) * cosLat).toFloat() * scale
+            fun mapY(lat: Double): Float = h - (offsetY + (lat - minLat).toFloat() * scale)
+
+            path.reset()
+            points.forEachIndexed { idx, (lat, lon) ->
+                val px = mapX(lon)
+                val py = mapY(lat)
+                if (idx == 0) path.moveTo(px, py) else path.lineTo(px, py)
+            }
+
+            glowPaint.strokeWidth = 6f * dp
+            routePaint.strokeWidth = 2.4f * dp
+            canvas.drawPath(path, glowPaint)
+            canvas.drawPath(path, routePaint)
+
+            val (sLat, sLon) = points.first()
+            val (eLat, eLon) = points.last()
+            canvas.drawCircle(mapX(sLon), mapY(sLat), 4.5f * dp, startPaint)
+            canvas.drawCircle(mapX(eLon), mapY(eLat), 4.5f * dp, endPaint)
+        }
+    }
+
+    private inner class ActivityTraceCard(
+        context: Context,
+        private val spec: TraceChartSpec,
+        private val points: List<Pair<Int, Double>>,
+        private val timelineDuration: Int,
+        private val onScrub: (Float?) -> Unit
+    ) : LinearLayout(context) {
+
+        private val readoutView: TextView
+        private val canvasView: TraceCanvasView
+        private val avgVal = points.map { it.second }.average()
+        private val minVal = points.minOf { it.second }
+        private val maxVal = points.maxOf { it.second }
+
+        init {
+            orientation = VERTICAL
+            background = FormTheme.surfaceDrawable(context, Color.parseColor("#0A1016"), FormTheme.LINE, 12f, 1f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+
+            val header = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            header.addView(
+                View(context).apply {
+                    background = FormTheme.surfaceDrawable(context, spec.color, null, 999f, 0f)
+                    layoutParams = LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(6) }
+                }
+            )
+            header.addView(
+                TextView(context).apply {
+                    text = spec.label
+                    setTextColor(FormTheme.INK)
+                    textSize = 13f
+                    typeface = FormTheme.fontSemiBold
+                    layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+                }
+            )
+            readoutView = TextView(context).apply {
+                textSize = 11.5f
+                typeface = FormTheme.fontSemiBold
+                fontFeatureSettings = "tnum"
+            }
+            header.addView(readoutView)
+            addView(header)
+            addView(spacer(dp(6)))
+
+            canvasView = TraceCanvasView(context).apply {
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(86))
+            }
+            addView(canvasView)
+            setScrubRatio(null, timelineDuration)
+        }
+
+        fun setScrubRatio(ratio: Float?, duration: Int) {
+            canvasView.scrubRatio = ratio
+            canvasView.invalidate()
+            if (ratio == null) {
+                readoutView.setTextColor(FormTheme.MUTED)
+                readoutView.text = if (spec.inverted) {
+                    "Avg ${formatVal(avgVal)} · Best ${formatVal(minVal)}"
+                } else {
+                    "Avg ${formatVal(avgVal)} · Max ${formatVal(maxVal)}"
+                }
+            } else {
+                val targetT = (ratio * duration).roundToInt()
+                val nearest = points.minByOrNull { kotlin.math.abs(it.first - targetT) } ?: points.first()
+                readoutView.setTextColor(FormTheme.INK)
+                readoutView.text = "@ ${formatClockShort(nearest.first)}  ${formatVal(nearest.second)}"
+            }
+        }
+
+        private fun formatVal(v: Double): String {
+            if (spec.format == "run" || spec.format == "swim") {
+                return "${formatClockShort(v.roundToInt())}${if (spec.format == "swim") "/100m" else "/km"}"
+            }
+            val fmt = if (spec.precision > 0) "%.${spec.precision}f" else "%.0f"
+            return "${String.format(Locale.US, fmt, v)} ${spec.unit}".trim()
+        }
+
+        private inner class TraceCanvasView(context: Context) : View(context) {
+            var scrubRatio: Float? = null
+
+            private val guidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = FormTheme.LINE
+                strokeWidth = 1f
+                pathEffect = DashPathEffect(floatArrayOf(6f, 6f), 0f)
+            }
+            private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = FormTheme.DIM
+                typeface = FormTheme.fontMedium
+            }
+            private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = spec.color
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+            private val scrubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = FormTheme.WHITE }
+            private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = spec.color }
+            private val linePath = Path()
+            private val fillPath = Path()
+
+            override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                super.onSizeChanged(w, h, oldw, oldh)
+                if (h > 0) {
+                    val topColor = (spec.color and 0x00FFFFFF) or 0x55000000
+                    val botColor = (spec.color and 0x00FFFFFF) or 0x06000000
+                    fillPaint.shader = LinearGradient(
+                        0f, 0f, 0f, h.toFloat(),
+                        intArrayOf(topColor, botColor),
+                        null,
+                        Shader.TileMode.CLAMP
+                    )
+                }
+            }
+
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                val w = width.toFloat().coerceAtLeast(1f)
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        onScrub((event.x / w).coerceIn(0f, 1f))
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        onScrub((event.x / w).coerceIn(0f, 1f))
+                        return true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                        onScrub(null)
+                        return true
+                    }
+                }
+                return super.onTouchEvent(event)
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val w = width.toFloat()
+                val h = height.toFloat()
+                if (w <= 0f || h <= 0f || points.size < 2) return
+                val dp = resources.displayMetrics.density
+
+                val topPad = 8f * dp
+                val botPad = 6f * dp
+                val plotH = (h - topPad - botPad).coerceAtLeast(1f)
+                val span = (maxVal - minVal).coerceAtLeast(1e-3)
+
+                canvas.drawLine(0f, topPad, w, topPad, guidePaint)
+                canvas.drawLine(0f, h - botPad, w, h - botPad, guidePaint)
+
+                fun xFor(tSec: Int): Float = ((tSec.toFloat() / timelineDuration.toFloat()) * w).coerceIn(0f, w)
+                fun yFor(v: Double): Float {
+                    val norm = ((v - minVal) / span).toFloat().coerceIn(0f, 1f)
+                    val directed = if (spec.inverted) 1f - norm else norm
+                    return topPad + plotH * (1f - directed)
+                }
+
+                linePath.reset()
+                fillPath.reset()
+                var firstX = 0f
+                var lastX = 0f
+                points.forEachIndexed { idx, (t, v) ->
+                    val px = xFor(t)
+                    val py = yFor(v)
+                    if (idx == 0) {
+                        firstX = px
+                        linePath.moveTo(px, py)
+                        fillPath.moveTo(px, h - botPad)
+                        fillPath.lineTo(px, py)
+                    } else {
+                        linePath.lineTo(px, py)
+                        fillPath.lineTo(px, py)
+                    }
+                    lastX = px
+                }
+                fillPath.lineTo(lastX, h - botPad)
+                fillPath.lineTo(firstX, h - botPad)
+                fillPath.close()
+
+                canvas.drawPath(fillPath, fillPaint)
+                linePaint.strokeWidth = 1.9f * dp
+                canvas.drawPath(linePath, linePaint)
+
+                labelPaint.textSize = 9.5f * dp
+                val topLabel = if (spec.inverted) formatVal(minVal) else formatVal(maxVal)
+                canvas.drawText(topLabel, 2f * dp, topPad + 10f * dp, labelPaint)
+
+                scrubRatio?.let { r ->
+                    val sx = (r * w).coerceIn(0f, w)
+                    val targetT = (r * timelineDuration).roundToInt()
+                    val nearest = points.minByOrNull { kotlin.math.abs(it.first - targetT) } ?: points.first()
+                    val sy = yFor(nearest.second)
+                    scrubPaint.strokeWidth = 1.3f * dp
+                    canvas.drawLine(sx, 0f, sx, h, scrubPaint)
+                    canvas.drawCircle(sx, sy, 4.5f * dp, scrubPaint)
+                    canvas.drawCircle(sx, sy, 2.5f * dp, dotPaint)
+                }
+            }
+        }
     }
 
     private fun buildThreeMetricCard(items: List<Triple<String, String, String>>): LinearLayout {

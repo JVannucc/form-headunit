@@ -16,9 +16,12 @@ import android.os.PowerManager
 import com.formendurance.headunit.analytics.RideAnalyticsEngine
 import com.formendurance.headunit.audio.AudioCueEngine
 import com.formendurance.headunit.fit.FitWriter
+import com.formendurance.headunit.model.AthleteProfile
 import com.formendurance.headunit.model.FinishedRide
 import com.formendurance.headunit.model.FlatInterval
 import com.formendurance.headunit.model.LiveRideSnapshot
+import com.formendurance.headunit.model.PendingRideSummary
+import com.formendurance.headunit.model.RideDebrief
 import com.formendurance.headunit.model.RideLap
 import com.formendurance.headunit.model.RidePause
 import com.formendurance.headunit.model.RideRecord
@@ -31,8 +34,15 @@ import com.formendurance.headunit.sensors.DjiActionRemote
 import com.formendurance.headunit.sensors.GpsTracker
 import com.formendurance.headunit.sync.LocalStore
 import com.formendurance.headunit.sync.RideJournal
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /**
  * Foreground service owning the 1 Hz ride loop, GPS, Barometer, BLE sensors,
@@ -390,7 +400,27 @@ class RideRecorderService : Service() {
         emitSnapshot()
     }
 
-    fun finishAndSaveRide(): String? {
+    /** Builds a read-only post-ride summary preview without stopping or discarding the recording. */
+    fun buildFinishPreview(): PendingRideSummary? {
+        if (!isRecording) return null
+        val profile = store.loadProfile()
+        val endMs = System.currentTimeMillis()
+        val totals = computeTotals(endMs, profile)
+        val previewLaps = laps.toMutableList()
+        if (lapStartRecordIdx < records.size || previewLaps.isEmpty()) {
+            previewLaps += buildLapFromSlice(endMs, trigger = 7)
+        }
+        val defaultName = activeWorkoutName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: defaultRideNameForTime(startedAtMs)
+        return PendingRideSummary(
+            startedAtMs = startedAtMs,
+            defaultName = defaultName,
+            totals = totals,
+            laps = previewLaps
+        )
+    }
+
+    fun finishAndSaveRide(customName: String? = null, debrief: RideDebrief? = null): String? {
         crashDetector.stop()
         if (!isRecording) return null
         barometer.setAccumulating(false)
@@ -401,6 +431,66 @@ class RideRecorderService : Service() {
         closeCurrentLap(endMs, trigger = 7)
 
         val profile = store.loadProfile()
+        val totals = computeTotals(endMs, profile)
+        val finished = FinishedRide(
+            startedAtMs = startedAtMs,
+            endedAtMs = endMs,
+            ftpWatts = profile.ftpWatts,
+            records = records.toList(),
+            pauses = pauses.toList(),
+            laps = laps.toList(),
+            totals = totals
+        )
+
+        val finalName = customName?.trim()?.takeIf { it.isNotEmpty() }?.take(120)
+            ?: activeWorkoutName?.trim()?.takeIf { it.isNotEmpty() }?.take(120)
+            ?: defaultRideNameForTime(startedAtMs)
+
+        val utcOffsetMin = TimeZone.getDefault().getOffset(startedAtMs) / 60_000
+        val fitBytes = FitWriter.encode(finished, utcOffsetMin, "FormHeadUnit")
+        val rideId = "ride_${startedAtMs}"
+        store.savePendingFit(rideId, fitBytes)
+        if (!customName.isNullOrBlank() || debrief?.hasAnyFeedback() == true) {
+            val meta = debrief?.toJson() ?: JSONObject()
+            meta.put("name", finalName)
+            store.savePendingRideMeta(rideId, meta)
+        }
+        journal.clear()
+
+        val cleanedDebrief = debrief?.takeIf { it.hasAnyFeedback() }
+        store.saveActivityDetail(rideId, buildLocalActivityDetail(finished, profile, cleanedDebrief))
+
+        val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US)
+        store.addRideHistoryEntry(
+            JSONObject().apply {
+                put("id", rideId)
+                put("startedAtMs", startedAtMs)
+                put("date", isoFmt.format(Date(startedAtMs)))
+                put("type", "Ride")
+                put("name", finalName)
+                put("distanceKm", distanceM / 1000.0)
+                put("movingSec", movingSec)
+                put("ascentM", barometer.totalAscentM.toInt())
+                totals.avgPower?.let { put("avgPower", it) }
+                totals.normalizedPower?.let { put("np", it) }
+                totals.avgHr?.let { put("avgHr", it) }
+                totals.trainingStress?.let { put("tss", it.toInt()) }
+                totals.intensityFactor?.let { put("intensity", (it * 100.0).roundToInt()) }
+                totals.workJoules?.let { put("workKj", (it / 1000L).toInt()) }
+                cleanedDebrief?.let { put("debrief", it.toJson()) }
+            }
+        )
+
+        isRecording = false
+        isPaused = false
+        activeWorkoutName = null
+        activeIntervals = emptyList()
+        releaseWakeLock()
+        emitSnapshot()
+        return rideId
+    }
+
+    private fun computeTotals(endMs: Long, profile: AthleteProfile): RideTotals {
         val elapsedSec = ((endMs - startedAtMs) / 1000.0).coerceAtLeast(1.0)
         val movSec = movingSec.toDouble().coerceAtLeast(1.0)
         val avgPower = if (powerCount > 0) (powerSum / powerCount).toInt() else null
@@ -409,8 +499,7 @@ class RideRecorderService : Service() {
         val tss = if (np != null && ifVal != null && profile.ftpWatts > 0) {
             (movSec * np * ifVal) / (profile.ftpWatts * 36.0)
         } else null
-
-        val totals = RideTotals(
+        return RideTotals(
             elapsedSec = elapsedSec,
             movingSec = movSec,
             distanceM = distanceM,
@@ -429,43 +518,157 @@ class RideRecorderService : Service() {
             trainingStress = tss,
             workJoules = workJoules.takeIf { it > 0L }
         )
+    }
 
-        val finished = FinishedRide(
-            startedAtMs = startedAtMs,
-            endedAtMs = endMs,
-            ftpWatts = profile.ftpWatts,
-            records = records.toList(),
-            pauses = pauses.toList(),
-            laps = laps.toList(),
-            totals = totals
-        )
+    private fun defaultRideNameForTime(atMs: Long): String {
+        val cal = Calendar.getInstance().apply { timeInMillis = atMs }
+        val hour = cal.get(Calendar.HOUR_OF_DAY)
+        return when {
+            hour in 5..10 -> "Morning ride"
+            hour in 11..13 -> "Lunch ride"
+            hour in 14..16 -> "Afternoon ride"
+            hour in 17..20 -> "Evening ride"
+            else -> "Night ride"
+        }
+    }
 
-        val utcOffsetMin = TimeZone.getDefault().getOffset(startedAtMs) / 60_000
-        val fitBytes = FitWriter.encode(finished, utcOffsetMin, "FormHeadUnit")
-        val rideId = "ride_${startedAtMs}"
-        store.savePendingFit(rideId, fitBytes)
-        journal.clear()
-        store.addRideHistoryEntry(
-            org.json.JSONObject().apply {
-                put("id", rideId)
-                put("startedAtMs", startedAtMs)
-                put("name", activeWorkoutName ?: "Ride")
-                put("distanceKm", distanceM / 1000.0)
-                put("movingSec", movingSec)
-                put("ascentM", barometer.totalAscentM.toInt())
-                if (avgPower != null) put("avgPower", avgPower)
-                if (np != null) put("np", np)
-                if (tss != null) put("tss", tss.toInt())
+    private fun buildLocalActivityDetail(
+        finished: FinishedRide,
+        profile: AthleteProfile,
+        debrief: RideDebrief?
+    ): JSONObject {
+        val recs = finished.records
+        val route = JSONArray()
+        val gpsRecs = recs.filter { it.lat != null && it.lon != null }
+        val routeStep = maxOf(1, (gpsRecs.size + 149) / 150)
+        for (i in gpsRecs.indices step routeStep) {
+            val r = gpsRecs[i]
+            route.put(JSONArray().put(r.lat!!).put(r.lon!!))
+        }
+        if (gpsRecs.size >= 2 && (gpsRecs.lastIndex % routeStep) != 0) {
+            val last = gpsRecs.last()
+            route.put(JSONArray().put(last.lat!!).put(last.lon!!))
+        }
+
+        val streams = JSONObject()
+        fun addStream(key: String, extractor: (RideRecord) -> Double?) {
+            val pts = ArrayList<Pair<Int, Double>>()
+            for (r in recs) {
+                val v = extractor(r) ?: continue
+                val tSec = ((r.tMs - finished.startedAtMs) / 1000L).toInt().coerceAtLeast(0)
+                pts += Pair(tSec, v)
             }
-        )
+            if (pts.size < 2) return
+            val step = maxOf(1, (pts.size + 119) / 120)
+            val arr = JSONArray()
+            for (i in pts.indices step step) {
+                arr.put(JSONArray().put(pts[i].first).put(pts[i].second))
+            }
+            if (pts.lastIndex % step != 0) {
+                arr.put(JSONArray().put(pts.last().first).put(pts.last().second))
+            }
+            streams.put(key, arr)
+        }
+        addStream("heartRate") { it.heartRateBpm?.toDouble() }
+        addStream("power") { it.powerWatts?.toDouble() }
+        addStream("pace") { it.speedMps?.let { mps -> ((mps * 3.6) * 10.0).roundToInt() / 10.0 } }
+        addStream("altitude") { it.altitudeM?.let { alt -> (alt * 10.0).roundToInt() / 10.0 } }
+        addStream("cadence") { it.cadenceRpm?.toDouble() }
+        addStream("grade") { it.gradePercent?.let { g -> (g * 10.0).roundToInt() / 10.0 } }
 
-        isRecording = false
-        isPaused = false
-        activeWorkoutName = null
-        activeIntervals = emptyList()
-        releaseWakeLock()
-        emitSnapshot()
-        return rideId
+        val splitsArr = JSONArray()
+        finished.laps.forEachIndexed { idx, lap ->
+            splitsArr.put(JSONObject().apply {
+                put("number", idx + 1)
+                put("seconds", lap.movingSec.roundToInt())
+                put("distanceKm", (lap.distanceM / 1000.0 * 100.0).roundToInt() / 100.0)
+                lap.avgPower?.let { put("averagePower", it) }
+                lap.avgHr?.let { put("averageHr", it) }
+            })
+        }
+
+        val zonesArr = JSONArray()
+        val powerRecs = recs.mapNotNull { it.powerWatts }
+        if (powerRecs.size >= 5 && profile.ftpWatts > 0) {
+            val ftp = profile.ftpWatts.toDouble()
+            val limitsPct = listOf(55, 75, 90, 105, null)
+            val names = listOf("Z1 Recovery", "Z2 Endurance", "Z3 Tempo", "Z4 Threshold", "Z5 VO2 Max")
+            val counts = IntArray(5)
+            for (w in powerRecs) {
+                val pct = (w / ftp) * 100.0
+                val zi = when {
+                    pct <= 55.0 -> 0
+                    pct <= 75.0 -> 1
+                    pct <= 90.0 -> 2
+                    pct <= 105.0 -> 3
+                    else -> 4
+                }
+                counts[zi]++
+            }
+            val rows = JSONArray()
+            for (i in 0..4) {
+                val pct = ((counts[i] * 100.0) / powerRecs.size).roundToInt()
+                rows.put(JSONObject().apply {
+                    put("name", names[i])
+                    put("seconds", counts[i])
+                    put("percent", pct)
+                    limitsPct[i]?.let { put("upper", it) }
+                })
+            }
+            zonesArr.put(JSONObject().apply {
+                put("name", "Power")
+                put("source", "FTP ${profile.ftpWatts} W")
+                put("unit", "% FTP")
+                put("zones", rows)
+            })
+        }
+        val hrRecs = recs.mapNotNull { it.heartRateBpm }
+        if (hrRecs.size >= 5 && profile.maxHrBpm > 0) {
+            val maxHr = profile.maxHrBpm.toDouble()
+            val b1 = (maxHr * 0.60).roundToInt()
+            val b2 = (maxHr * 0.70).roundToInt()
+            val b3 = (maxHr * 0.80).roundToInt()
+            val b4 = (maxHr * 0.90).roundToInt()
+            val uppers = listOf(b1, b2, b3, b4, null)
+            val names = listOf("Z1 Easy", "Z2 Aerobic", "Z3 Tempo", "Z4 Threshold", "Z5 Max")
+            val counts = IntArray(5)
+            for (h in hrRecs) {
+                val zi = when {
+                    h <= b1 -> 0
+                    h <= b2 -> 1
+                    h <= b3 -> 2
+                    h <= b4 -> 3
+                    else -> 4
+                }
+                counts[zi]++
+            }
+            val rows = JSONArray()
+            for (i in 0..4) {
+                val pct = ((counts[i] * 100.0) / hrRecs.size).roundToInt()
+                rows.put(JSONObject().apply {
+                    put("name", names[i])
+                    put("seconds", counts[i])
+                    put("percent", pct)
+                    uppers[i]?.let { put("upper", it) }
+                })
+            }
+            zonesArr.put(JSONObject().apply {
+                put("name", "Heart rate")
+                put("source", "Max HR ${profile.maxHrBpm} bpm")
+                put("unit", "bpm")
+                put("zones", rows)
+            })
+        }
+
+        return JSONObject().apply {
+            put("paceMode", "speed")
+            put("ascentM", finished.totals.ascentM.roundToInt())
+            put("route", route)
+            put("streams", streams)
+            put("splits", splitsArr)
+            put("zones", zonesArr)
+            debrief?.let { put("debrief", it.toJson()) }
+        }
     }
 
     /** Stops and discards the active ride without writing a FIT file or history entry. */
@@ -687,7 +890,7 @@ class RideRecorderService : Service() {
         emitSnapshot()
     }
 
-    private fun closeCurrentLap(endMs: Long, trigger: Int) {
+    private fun buildLapFromSlice(endMs: Long, trigger: Int): RideLap {
         val slice = if (lapStartRecordIdx < records.size) records.subList(lapStartRecordIdx, records.size) else emptyList()
         val pwrs = slice.mapNotNull { it.powerWatts }
         val hrs = slice.mapNotNull { it.heartRateBpm }
@@ -696,7 +899,7 @@ class RideRecorderService : Service() {
         val lapDist = (distanceM - lapStartDistM).coerceAtLeast(0.0)
         val lapMov = slice.size.toDouble().coerceAtLeast(1.0)
 
-        laps += RideLap(
+        return RideLap(
             startMs = lapStartMs, endMs = endMs,
             startLat = slice.firstOrNull { it.lat != null }?.lat,
             startLon = slice.firstOrNull { it.lon != null }?.lon,
@@ -715,6 +918,10 @@ class RideRecorderService : Service() {
             workJoules = if (pwrs.isNotEmpty()) pwrs.sum().toLong() else null,
             trigger = trigger
         )
+    }
+
+    private fun closeCurrentLap(endMs: Long, trigger: Int) {
+        laps += buildLapFromSlice(endMs, trigger)
         lapStartMs = endMs; lapStartRecordIdx = records.size
         lapStartDistM = distanceM
         lapStartAscentM = barometer.totalAscentM
