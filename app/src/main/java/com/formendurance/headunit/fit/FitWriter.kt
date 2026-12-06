@@ -257,7 +257,7 @@ object FitWriter {
             semicircles(firstPos?.lat),
             semicircles(firstPos?.lon),
             SPORT_CYCLING,
-            SUB_SPORT_GENERIC,
+            com.formendurance.headunit.model.RideSubtype.fromKey(ride.subtype).fitSubSport,
             scaled(t.elapsedSec, 1000.0),
             scaled(t.movingSec, 1000.0),
             scaled(t.distanceM, 100.0),

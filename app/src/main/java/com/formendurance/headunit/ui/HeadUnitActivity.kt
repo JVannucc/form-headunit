@@ -154,6 +154,7 @@ class HeadUnitActivity : AppCompatActivity() {
     private lateinit var homeDateText: TextView
     private lateinit var heroSessionCard: EditorialHeroCardView
     private lateinit var freeRideSubtitleText: TextView
+    private lateinit var homeRideTypeCards: RideTypeCardsView
     private lateinit var routesChipText: TextView
     private lateinit var profileChipText: TextView
     private lateinit var weekDoneText: TextView
@@ -698,11 +699,13 @@ class HeadUnitActivity : AppCompatActivity() {
         postRideSummaryView = PostRideSummaryView(
             context = this,
             onKeepRiding = { showRideScreen() },
-            onSaveRide = { name, debrief ->
+            onSaveRide = { name, subtype, debrief ->
                 showingPostRideSummary = false
+                store.selectedRideType = subtype
+                if (::homeRideTypeCards.isInitialized) homeRideTypeCards.setSelected(subtype)
                 if (::page4Laps.isInitialized) page4Laps.resetSelection()
                 if (liveTrackEnabled) companionServer.sendLiveTrackEvent(JSONObject().put("type", "LIVE_END"))
-                recorder?.finishAndSaveRide(name, debrief)
+                recorder?.finishAndSaveRide(name, debrief, subtype)
                 refreshHomeWorkout()
                 refreshActivitiesView()
                 selectMainTab("activities")
@@ -1071,7 +1074,7 @@ class HeadUnitActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(248))
             setOnClickListener {
                 val workout = pickTodaysWorkout()
-                recorder?.startRide(workout, selectedCourse())
+                recorder?.startRide(workout, selectedCourse(), store.selectedRideType)
                 ridePage = if (workout != null) 0 else 1
                 showRideScreen()
             }
@@ -1084,7 +1087,7 @@ class HeadUnitActivity : AppCompatActivity() {
             background = keyBg(FormTheme.PANEL, FormTheme.LINE, radiusDp = 20)
             setPadding(dp(14), dp(14), dp(14), dp(14))
             setOnClickListener {
-                recorder?.startRide(null, selectedCourse())
+                recorder?.startRide(null, selectedCourse(), store.selectedRideType)
                 ridePage = 1 // Land directly on the rider's primary Custom Data Screen
                 showRideScreen()
             }
@@ -1280,11 +1283,20 @@ class HeadUnitActivity : AppCompatActivity() {
         weekCard.addView(weekSubRow)
         weekCard.addView(barTrack)
 
+        homeRideTypeCards = RideTypeCardsView(this).apply {
+            setSelected(store.selectedRideType)
+            onSelect = { sub ->
+                store.selectedRideType = sub.key
+            }
+        }
+
         scrollContent.addView(headerRow)
         scrollContent.addView(heroSessionCard)
         scrollContent.addView(spacer(dp(12)))
         scrollContent.addView(freeRideCard)
-        scrollContent.addView(spacer(dp(10)))
+        scrollContent.addView(spacer(dp(12)))
+        scrollContent.addView(homeRideTypeCards)
+        scrollContent.addView(spacer(dp(12)))
         scrollContent.addView(quickChipRow)
         scrollContent.addView(spacer(dp(10)))
         scrollContent.addView(weekCard)

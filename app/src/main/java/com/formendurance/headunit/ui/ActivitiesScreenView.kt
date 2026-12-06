@@ -26,6 +26,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.formendurance.headunit.model.RideDebrief
+import com.formendurance.headunit.model.RideSubtype
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -538,12 +539,18 @@ class ActivitiesScreenView(
         detailBody.addView(spacer(dp(6)))
 
         // Full-bleed Sport Hero Card (matching ActivityHero in form-mobile/App.tsx)
+        val subtypeKey = e.optString("subtype", "").trim().ifBlank { detail?.optString("subtype", "")?.trim().orEmpty() }
+        val subtypeLabel = if (type.equals("Ride", true) || type.contains("ride", true) || type.contains("cycl", true)) {
+            val sub = RideSubtype.fromKey(subtypeKey)
+            if (subtypeKey.isNotBlank()) "${sub.label} Ride" else type
+        } else type
         val distHeroStr = if (distKm > 0.05) String.format(Locale.US, "%.1f", distKm) else "—"
         val heroBanner = ActivityHeroBannerView(context).apply {
             update(
-                sport = type,
+                sport = subtypeLabel,
                 title = name,
-                meta = "$heroDay  ·  $distHeroStr km"
+                meta = "$heroDay  ·  $distHeroStr km",
+                subtype = subtypeKey.takeIf { it.isNotBlank() }
             )
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(172))
         }
@@ -1918,10 +1925,7 @@ class ActivitiesScreenView(
         private var sportText = "Ride"
         private var titleText = "Ride"
         private var metaText = ""
-
-        private val photoBitmap: Bitmap? = runCatching {
-            context.assets.open("art/cycling.jpg").use { BitmapFactory.decodeStream(it) }
-        }.getOrNull()
+        private var photoBitmap: Bitmap? = RideTypeCardsView.loadArtwork(context, "art/cycling.jpg")
 
         private val clipPath = Path()
         private val rect = RectF()
@@ -1945,10 +1949,12 @@ class ActivitiesScreenView(
             typeface = FormTheme.fontRegular
         }
 
-        fun update(sport: String, title: String, meta: String) {
+        fun update(sport: String, title: String, meta: String, subtype: String? = null) {
             sportText = sport
             titleText = title
             metaText = meta
+            val assetPath = RideSubtype.fromKey(subtype).assetPath
+            photoBitmap = RideTypeCardsView.loadArtwork(context, assetPath)
             invalidate()
         }
 

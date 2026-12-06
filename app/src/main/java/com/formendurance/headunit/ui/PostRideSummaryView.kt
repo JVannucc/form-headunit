@@ -32,7 +32,7 @@ import kotlin.math.roundToInt
 class PostRideSummaryView(
     context: Context,
     private val onKeepRiding: () -> Unit,
-    private val onSaveRide: (name: String, debrief: RideDebrief) -> Unit,
+    private val onSaveRide: (name: String, subtype: String, debrief: RideDebrief) -> Unit,
     private val onDiscardRide: () -> Unit
 ) : FrameLayout(context) {
 
@@ -211,6 +211,14 @@ class PostRideSummaryView(
 
         body.addView(spacer(dp(14)))
 
+        // 5b. Ride type selector (Road / Gravel / Mountain / Time trial / Indoor)
+        val typeCards = RideTypeCardsView(context).apply {
+            setSelected(summary.subtype)
+        }
+        body.addView(typeCards)
+
+        body.addView(spacer(dp(14)))
+
         // 6. How did it feel? (Effort 1–10 + Outcome + Discomfort + Note)
         val panel = DebriefEditorPanel(context)
         debriefPanel = panel
@@ -243,7 +251,7 @@ class PostRideSummaryView(
             minimumHeight = dp(56)
             setOnClickListener {
                 val chosenName = editName.text?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: summary.defaultName
-                onSaveRide(chosenName, panel.readDebrief())
+                onSaveRide(chosenName, typeCards.getSelected().key, panel.readDebrief())
             }
         }
         body.addView(saveBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(56)))

@@ -26,6 +26,7 @@ import com.formendurance.headunit.model.RideDebrief
 import com.formendurance.headunit.model.RideLap
 import com.formendurance.headunit.model.RidePause
 import com.formendurance.headunit.model.RideRecord
+import com.formendurance.headunit.model.RideSubtype
 import com.formendurance.headunit.model.RideTotals
 import com.formendurance.headunit.model.SyncedWorkout
 import com.formendurance.headunit.model.WorkoutProgress
@@ -85,6 +86,7 @@ class RideRecorderService : Service() {
 
     private var isRecording = false
     private var isPaused = false
+    private var activeRideSubtype: String = "road"
     private var startedAtMs = 0L
     private var pauseStartMs: Long? = null
     private var movingSec = 0
@@ -296,9 +298,14 @@ class RideRecorderService : Service() {
         cachedProfile = store.loadProfile()
     }
 
-    fun startRide(workout: SyncedWorkout?, course: com.formendurance.headunit.model.SyncedCourse? = null) {
+    fun startRide(
+        workout: SyncedWorkout?,
+        course: com.formendurance.headunit.model.SyncedCourse? = null,
+        rideSubtype: String? = null
+    ) {
         cachedProfile = store.loadProfile()
         val profile = cachedProfile
+        activeRideSubtype = RideSubtype.fromKey(rideSubtype ?: store.selectedRideType).key
         analytics.configure(ftp = profile.ftpWatts)
         analytics.reset()
         climbProEngine.loadFreerideLibrary(store.loadCourses())
@@ -416,12 +423,17 @@ class RideRecorderService : Service() {
         return PendingRideSummary(
             startedAtMs = startedAtMs,
             defaultName = defaultName,
+            subtype = activeRideSubtype,
             totals = totals,
             laps = previewLaps
         )
     }
 
-    fun finishAndSaveRide(customName: String? = null, debrief: RideDebrief? = null): String? {
+    fun finishAndSaveRide(
+        customName: String? = null,
+        debrief: RideDebrief? = null,
+        subtype: String? = null
+    ): String? {
         crashDetector.stop()
         if (!isRecording) return null
         barometer.setAccumulating(false)
@@ -433,10 +445,12 @@ class RideRecorderService : Service() {
 
         val profile = store.loadProfile()
         val totals = computeTotals(endMs, profile)
+        val finalSubtype = RideSubtype.fromKey(subtype ?: activeRideSubtype).key
         val finished = FinishedRide(
             startedAtMs = startedAtMs,
             endedAtMs = endMs,
             ftpWatts = profile.ftpWatts,
+            subtype = finalSubtype,
             records = records.toList(),
             pauses = pauses.toList(),
             laps = laps.toList(),
@@ -451,11 +465,10 @@ class RideRecorderService : Service() {
         val fitBytes = FitWriter.encode(finished, utcOffsetMin, "FormHeadUnit")
         val rideId = "ride_${startedAtMs}"
         store.savePendingFit(rideId, fitBytes)
-        if (!customName.isNullOrBlank() || debrief?.hasAnyFeedback() == true) {
-            val meta = debrief?.toJson() ?: JSONObject()
-            meta.put("name", finalName)
-            store.savePendingRideMeta(rideId, meta)
-        }
+        val meta = debrief?.toJson() ?: JSONObject()
+        meta.put("name", finalName)
+        meta.put("subtype", finalSubtype)
+        store.savePendingRideMeta(rideId, meta)
         journal.clear()
 
         val cleanedDebrief = debrief?.takeIf { it.hasAnyFeedback() }
@@ -468,6 +481,7 @@ class RideRecorderService : Service() {
                 put("startedAtMs", startedAtMs)
                 put("date", isoFmt.format(Date(startedAtMs)))
                 put("type", "Ride")
+                put("subtype", finalSubtype)
                 put("name", finalName)
                 put("distanceKm", distanceM / 1000.0)
                 put("movingSec", movingSec)
@@ -662,6 +676,7 @@ class RideRecorderService : Service() {
         }
 
         return JSONObject().apply {
+            put("subtype", finished.subtype)
             put("paceMode", "speed")
             put("ascentM", finished.totals.ascentM.roundToInt())
             put("route", route)

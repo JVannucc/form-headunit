@@ -67,10 +67,31 @@ data class RideTotals(
     val workJoules: Long?
 )
 
+enum class RideSubtype(
+    val key: String,
+    val label: String,
+    val assetPath: String,
+    val fitSubSport: Int
+) {
+    ROAD("road", "Road", "art/cycling.jpg", 7),
+    GRAVEL("gravel", "Gravel", "art/cycling-gravel.jpg", 46),
+    MOUNTAIN("mountain", "Mountain", "art/cycling-mountain.jpg", 8),
+    TIME_TRIAL("time_trial", "Time trial", "art/cycling-time-trial.jpg", 0),
+    INDOOR("indoor", "Indoor", "art/cycling-indoor.jpg", 6);
+
+    companion object {
+        fun fromKey(raw: String?): RideSubtype {
+            val clean = raw?.trim()?.lowercase() ?: return ROAD
+            return values().firstOrNull { it.key == clean } ?: ROAD
+        }
+    }
+}
+
 data class FinishedRide(
     val startedAtMs: Long,
     val endedAtMs: Long,
     val ftpWatts: Int,
+    val subtype: String = "road",
     val records: List<RideRecord>,
     val pauses: List<RidePause>,
     val laps: List<RideLap>,
@@ -119,6 +140,7 @@ data class RideDebrief(
 data class PendingRideSummary(
     val startedAtMs: Long,
     val defaultName: String,
+    val subtype: String = "road",
     val totals: RideTotals,
     val laps: List<RideLap>
 )

@@ -355,6 +355,10 @@ class LocalStore(context: Context) {
         }.apply()
     }
 
+    var selectedRideType: String
+        get() = com.formendurance.headunit.model.RideSubtype.fromKey(prefs.getString("selected_ride_type", "road")).key
+        set(value) = prefs.edit().putString("selected_ride_type", com.formendurance.headunit.model.RideSubtype.fromKey(value).key).apply()
+
     var dimOnSteady: Boolean
         get() = prefs.getBoolean("dim_on_steady", false)
         set(value) = prefs.edit().putBoolean("dim_on_steady", value).apply()
