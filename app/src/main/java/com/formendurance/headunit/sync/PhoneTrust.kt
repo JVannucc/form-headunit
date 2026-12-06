@@ -33,6 +33,16 @@ class PhoneTrust(context: Context) {
         )
     }
 
+    /**
+     * True once the rider has allowed a Form app from before phones identified themselves. Such an
+     * app cannot be told apart from any other, so this lets every older app in, exactly as the
+     * unit behaved before approvals existed. It ends when a phone that does identify itself is
+     * allowed, because that phone no longer needs it.
+     */
+    var olderAppsAllowed: Boolean
+        get() = prefs.getBoolean(KEY_OLDER_APPS, false)
+        set(value) { prefs.edit().putBoolean(KEY_OLDER_APPS, value).apply() }
+
     /** Remembers this phone. A phone that is already listed has its name and secret replaced. */
     fun trust(phoneId: String, name: String, token: String) = synchronized(lock) {
         val kept = readAll().filter { it.getString(KEY_ID) != phoneId }
@@ -43,7 +53,10 @@ class PhoneTrust(context: Context) {
             .put(KEY_ADDED, System.currentTimeMillis())
         // Newest last; when full the oldest approval is the one that falls off.
         val all = (kept + entry).takeLast(MAX_PHONES)
-        prefs.edit().putString(KEY_PHONES, JSONArray().apply { all.forEach { put(it) } }.toString()).apply()
+        prefs.edit()
+            .putString(KEY_PHONES, JSONArray().apply { all.forEach { put(it) } }.toString())
+            .putBoolean(KEY_OLDER_APPS, false)
+            .apply()
     }
 
     fun list(): List<TrustedPhone> = synchronized(lock) {
@@ -54,7 +67,7 @@ class PhoneTrust(context: Context) {
 
     /** Every phone has to be approved again on its next connection. */
     fun forgetAll() = synchronized(lock) {
-        prefs.edit().remove(KEY_PHONES).apply()
+        prefs.edit().remove(KEY_PHONES).remove(KEY_OLDER_APPS).apply()
     }
 
     private fun readAll(): List<JSONObject> {
@@ -75,6 +88,7 @@ class PhoneTrust(context: Context) {
     companion object {
         private const val PREFS_NAME = "form_phone_trust"
         private const val KEY_PHONES = "phones"
+        private const val KEY_OLDER_APPS = "olderAppsAllowed"
         private const val KEY_ID = "phoneId"
         private const val KEY_NAME = "name"
         private const val KEY_HASH = "tokenSha256"

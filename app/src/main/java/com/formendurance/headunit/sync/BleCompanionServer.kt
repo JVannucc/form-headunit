@@ -123,8 +123,9 @@ class BleCompanionServer(
         class Unidentified(val device: BluetoothDevice) : PhoneLink()
         /**
          * Waiting for the rider's tap. [hello] is null for an older Form app that sends no HELLO:
-         * it is trusted for this connection only and never stored. [heldCommand] is that older
-         * app's first command, replayed once it is allowed so it is not lost.
+         * it has no identity to store, so one yes lets older apps in from then on (see
+         * [PhoneTrust.olderAppsAllowed]). [heldCommand] is that older app's first command,
+         * replayed once it is allowed so it is not lost.
          */
         class AwaitingApproval(
             val device: BluetoothDevice,
@@ -132,7 +133,7 @@ class BleCompanionServer(
             val name: String,
             val heldCommand: ByteArray?
         ) : PhoneLink()
-        /** [phoneId] is null for an older app trusted for this connection only. */
+        /** [phoneId] is null for an older app, which has no identity. */
         class Trusted(val device: BluetoothDevice, val phoneId: String?) : PhoneLink()
 
         val deviceOrNull: BluetoothDevice?
@@ -156,6 +157,8 @@ class BleCompanionServer(
     private sealed class LinkEvent {
         class PeerSubscribed(val device: BluetoothDevice) : LinkEvent()
         class Message(val device: BluetoothDevice, val first: FirstMessage, val frame: ByteArray) : LinkEvent()
+        /** A phone that has not said who it is asked for the status. */
+        class StatusReadByStranger(val device: BluetoothDevice) : LinkEvent()
         class Decision(val pending: PhoneLink.AwaitingApproval, val allow: Boolean) : LinkEvent()
         class PeerGone(val device: BluetoothDevice) : LinkEvent()
         object Reset : LinkEvent()
@@ -368,13 +371,38 @@ class BleCompanionServer(
                     // Older phone app: no HELLO, so it cannot be recognised, only asked about.
                     before is PhoneLink.None || before is PhoneLink.Unidentified -> {
                         endLink()
-                        val held = event.frame.takeIf { it[0] == FRAME_CMD }
-                        val pending = PhoneLink.AwaitingApproval(device, null, LEGACY_PHONE_NAME, held)
-                        link = pending
-                        askRider(pending)
+                        if (phoneTrust.olderAppsAllowed) {
+                            // The rider already said yes to an older app: carry on as it always did.
+                            link = PhoneLink.Trusted(device, null)
+                            onStatusChanged("Phone Connected")
+                            handleRxFrame(device, event.frame)
+                        } else {
+                            val held = event.frame.takeIf { it[0] == FRAME_CMD }
+                            val pending = PhoneLink.AwaitingApproval(device, null, LEGACY_PHONE_NAME, held)
+                            link = pending
+                            askRider(pending)
+                        }
                     }
                     // Anything else from a phone that is still waiting for the rider is dropped.
                     else -> Unit
+                }
+            }
+
+            // An older app reads the status before it writes anything, so the read is its first sign.
+            is LinkEvent.StatusReadByStranger -> {
+                val device = event.device
+                val mine = before is PhoneLink.None ||
+                    (before is PhoneLink.Unidentified && before.device.address == device.address)
+                if (mine) {
+                    endLink()
+                    if (phoneTrust.olderAppsAllowed) {
+                        link = PhoneLink.Trusted(device, null)
+                        onStatusChanged("Phone Connected")
+                    } else {
+                        val pending = PhoneLink.AwaitingApproval(device, null, LEGACY_PHONE_NAME, null)
+                        link = pending
+                        askRider(pending)
+                    }
                 }
             }
 
@@ -391,6 +419,9 @@ class BleCompanionServer(
                 if (pending.hello != null) {
                     phoneTrust.trust(pending.hello.phoneId, pending.name, pending.hello.token)
                     sendHelloReply(pending.device, "HELLO_OK")
+                } else {
+                    // One yes covers the older app from now on; it has no identity to remember.
+                    phoneTrust.olderAppsAllowed = true
                 }
                 onStatusChanged("Phone Connected")
                 pending.heldCommand?.let { handleRxFrame(pending.device, it) }
@@ -576,6 +607,9 @@ class BleCompanionServer(
             characteristic: BluetoothGattCharacteristic
         ) {
             // The status (firmware, pending rides, Wi-Fi) is only for an allowed phone.
+            if ((link as? PhoneLink.Trusted)?.device?.address != device.address &&
+                characteristic.uuid == UUID_STATUS_READ
+            ) transition(LinkEvent.StatusReadByStranger(device))
             val allowed = (link as? PhoneLink.Trusted)?.device?.address == device.address
             if (characteristic.uuid == UUID_STATUS_READ && allowed) {
                 val appVersion = runCatching {
