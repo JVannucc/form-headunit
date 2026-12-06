@@ -26,21 +26,12 @@ data class ScannedBleDevice(
     val kind: String // "HR", "PWR", "CSC", "RADAR", "DJI", "BLE"
 )
 
-enum class RadarLightMode(val label: String, val opcode: Byte) {
-    DAY_FLASH("DAY", 0x03),
-    PELOTON("PEL", 0x02),
-    SOLID("SOLID", 0x01),
-    OFF("OFF", 0x00);
-
-    fun next(): RadarLightMode = values()[(ordinal + 1) % values().size]
-}
-
 /**
  * Simultaneous BLE Central manager for cycling sensors:
  * - Heart Rate (0x180D / 0x2A37)
  * - Cycling Power (0x1818 / 0x2A63, including crank cadence + L/R balance)
  * - Cycling Speed & Cadence (0x1816 / 0x2A5B)
- * - Rear Radar (Garmin Varia / Magene / Coospo TR70 compatible + light mode control + GATT inspector)
+ * - Rear Radar (Garmin Varia / Magene / Coospo TR70 compatible target alerts)
  */
 @SuppressLint("MissingPermission")
 class BleSensorManager(private val context: Context) {
@@ -83,8 +74,6 @@ class BleSensorManager(private val context: Context) {
     @Volatile var cadenceRpm: Int? = null; private set
     @Volatile var radarTargets: List<RadarTarget> = emptyList(); private set
     @Volatile var lastRadarPacketHex: String? = null; private set
-    @Volatile var radarLightMode: RadarLightMode = RadarLightMode.DAY_FLASH; private set
-    private var radarWriteChar: BluetoothGattCharacteristic? = null
 
     private var lastHrAtMs = 0L
     private var lastPwrAtMs = 0L
@@ -216,31 +205,6 @@ class BleSensorManager(private val context: Context) {
         gatts.values.forEach { runCatching { it.close() } }
         gatts.clear()
         activeConnectedKeys.clear()
-        radarWriteChar = null
-    }
-
-    /** Cycles the Coospo TR70 / Varia tail light mode (Day Flash -> Peloton -> Solid -> Off). */
-    fun cycleRadarLightMode(): RadarLightMode {
-        val next = radarLightMode.next()
-        setRadarLightMode(next)
-        return next
-    }
-
-    fun setRadarLightMode(mode: RadarLightMode) {
-        radarLightMode = mode
-        val gatt = gatts.entries.firstOrNull { it.key.startsWith("radar:") }?.value ?: return
-        val ch = radarWriteChar ?: return
-        // Standard radar light mode payload: [0x01 = light control, modeOpcode]
-        val payload = byteArrayOf(0x01, mode.opcode)
-        ch.writeType = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
-            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        } else {
-            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        }
-        @Suppress("DEPRECATION")
-        ch.value = payload
-        @Suppress("DEPRECATION")
-        gatt.writeCharacteristic(ch)
     }
 
     private fun scheduleReconnect(role: String, key: String, address: String) {
@@ -276,7 +240,6 @@ class BleSensorManager(private val context: Context) {
                 gatt.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                 activeConnectedKeys -= key
-                if (role == "radar") radarWriteChar = null
                 if (status != BluetoothGatt.GATT_SUCCESS || immediate) {
                     runCatching { gatt.close() }
                     gatts.remove(key)
@@ -296,23 +259,18 @@ class BleSensorManager(private val context: Context) {
             gatt.getService(UUID_CSC_SERVICE)?.getCharacteristic(UUID_CSC_MEAS)?.let { notifyQueue += it }
             gatt.getService(UUID_VARIA_SERVICE)?.getCharacteristic(UUID_VARIA_RADAR_MEAS)?.let { notifyQueue += it }
 
-            // If this is a Coospo TR70 or vendor-specific radar, capture both its notify
-            // characteristic (for vehicle targets) and its writable characteristic (for light modes).
-            if (role == "radar") {
+            // If this is a Coospo TR70 or vendor-specific radar without standard Varia UUID, subscribe to its notify char.
+            if (role == "radar" && notifyQueue.isEmpty()) {
                 for (svc in gatt.services) {
                     val s = svc.uuid.toString().lowercase()
                     if (s.startsWith("00001800") || s.startsWith("00001801") || s.startsWith("0000180a")) continue
                     for (ch in svc.characteristics) {
-                        if (notifyQueue.isEmpty() && (ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
+                        if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
                             notifyQueue += ch
-                        }
-                        if (radarWriteChar == null &&
-                            ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0 ||
-                                (ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0)
-                        ) {
-                            radarWriteChar = ch
+                            break
                         }
                     }
+                    if (notifyQueue.isNotEmpty()) break
                 }
             }
             enableNextNotification(gatt)

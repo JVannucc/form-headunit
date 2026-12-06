@@ -42,7 +42,6 @@ import com.formendurance.headunit.model.LiveRideSnapshot
 import com.formendurance.headunit.model.RideDebrief
 import com.formendurance.headunit.model.SyncedComputerProfile
 import com.formendurance.headunit.model.SyncedWorkout
-import com.formendurance.headunit.sensors.RadarLightMode
 import com.formendurance.headunit.sensors.ScannedBleDevice
 import com.formendurance.headunit.service.RideRecorderService
 import com.formendurance.headunit.sync.BleCompanionServer
@@ -213,7 +212,6 @@ class HeadUnitActivity : AppCompatActivity() {
     private lateinit var drawerBellBtn: Button
     private lateinit var drawerFieldsBtn: Button
     private lateinit var drawerLiveBtn: Button
-    private lateinit var drawerLightBtn: Button
     private lateinit var drawerDjiBtn: Button
     private lateinit var drawerDiscardBtn: Button
     private var quickDrawerOpen = false
@@ -817,12 +815,6 @@ class HeadUnitActivity : AppCompatActivity() {
                 if (dev.role == "dji") recorder?.djiRemote?.disconnect()
                 renderSensorsView(force = true)
             },
-            onSelectRadarLightMode = { mode ->
-                recorder?.bleSensors?.setRadarLightMode(mode)
-                recorder?.audioCues?.intervalCountdown()
-                updateDrawerState()
-                renderSensorsView(force = true)
-            },
             onOpenDjiRemote = { toggleDjiSheet(true) },
             onToggleWifi = { enable ->
                 val ok = WifiController.setWifiEnabled(this, enable)
@@ -870,7 +862,6 @@ class HeadUnitActivity : AppCompatActivity() {
     private fun renderSensorsView(force: Boolean = false) {
         if (!::sensorsView.isInitialized) return
         val s = currentSnap
-        val lightMode = recorder?.bleSensors?.radarLightMode ?: RadarLightMode.DAY_FLASH
         val wifi = WifiController.getStatus(this)
         sensorsView.render(
             SensorsViewState(
@@ -884,7 +875,6 @@ class HeadUnitActivity : AppCompatActivity() {
                 livePowerWatts = s.power3sWatts ?: s.powerWatts,
                 liveHrBpm = s.heartRateBpm,
                 liveCadenceRpm = s.cadenceRpm,
-                radarLightMode = lightMode,
                 radarTargetCount = s.radarTargets.size,
                 wifiEnabled = wifi.enabled,
                 wifiConnected = wifi.connected,
@@ -1827,17 +1817,11 @@ class HeadUnitActivity : AppCompatActivity() {
         sheet.addView(row1)
         sheet.addView(spacer(dp(8)))
 
-        // Row 2: Live Track | Light · DAY | DJI Cam
+        // Row 2: Live Track | DJI Cam
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         drawerLiveBtn = makeDrawerTile("Live ON", FormTheme.SUCCESS_BG, FormTheme.SUCCESS_TEXT, FormTheme.SUCCESS_BORDER) {
             liveTrackEnabled = !liveTrackEnabled
             if (!liveTrackEnabled) companionServer.sendLiveTrackEvent(JSONObject().put("type", "LIVE_END"))
-            updateDrawerState()
-            resetDrawerAutoDismiss()
-        }
-        drawerLightBtn = makeDrawerTile("Light · DAY", FormTheme.BTN_BG, FormTheme.INK, FormTheme.BTN_BORDER) {
-            recorder?.bleSensors?.cycleRadarLightMode()
-            recorder?.audioCues?.intervalCountdown()
             updateDrawerState()
             resetDrawerAutoDismiss()
         }
@@ -1846,8 +1830,6 @@ class HeadUnitActivity : AppCompatActivity() {
             toggleDjiSheet(true)
         }
         row2.addView(drawerLiveBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
-        row2.addView(spacer(dp(8)))
-        row2.addView(drawerLightBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
         row2.addView(spacer(dp(8)))
         row2.addView(drawerDjiBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
         sheet.addView(row2)
@@ -1929,9 +1911,6 @@ class HeadUnitActivity : AppCompatActivity() {
                 drawerLiveBtn.background = keyBg(FormTheme.BTN_BG, FormTheme.BTN_BORDER, radiusDp = 12)
             }
         }
-
-        val lightMode = recorder?.bleSensors?.radarLightMode ?: RadarLightMode.DAY_FLASH
-        drawerLightBtn.text = "Light · ${lightMode.label}"
 
         val dji = s.djiState
         when {

@@ -14,7 +14,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.formendurance.headunit.model.DjiCameraState
-import com.formendurance.headunit.sensors.RadarLightMode
 import com.formendurance.headunit.sensors.ScannedBleDevice
 import com.formendurance.headunit.sync.SavedBleDevice
 import java.util.Locale
@@ -30,7 +29,6 @@ data class SensorsViewState(
     val livePowerWatts: Int? = null,
     val liveHrBpm: Int? = null,
     val liveCadenceRpm: Int? = null,
-    val radarLightMode: RadarLightMode = RadarLightMode.DAY_FLASH,
     val radarTargetCount: Int = 0,
     val wifiEnabled: Boolean = false,
     val wifiConnected: Boolean = false,
@@ -40,14 +38,13 @@ data class SensorsViewState(
 /**
  * Flagship Sensors, Radar & DJI Action 4 Manager matching form-mobile's DevicesScreen.
  * Grouped Form Steel cards, monochrome vector glyphs (zero emojis), live telemetry pills,
- * 4-mode Rear Radar tail-light segmented bar, DJI remote launcher, and inline BLE scan list.
+ * Rear Radar status/pairing, DJI remote launcher, and inline BLE scan list.
  */
 class SensorsScreenView(
     context: Context,
     private val onToggleScan: (start: Boolean) -> Unit,
     private val onPairDevice: (ScannedBleDevice) -> Unit,
     private val onForgetDevice: (SavedBleDevice) -> Unit,
-    private val onSelectRadarLightMode: (RadarLightMode) -> Unit,
     private val onOpenDjiRemote: () -> Unit,
     private val onToggleWifi: (enable: Boolean) -> Unit,
     private val onOpenWifiNetworks: () -> Unit
@@ -253,74 +250,6 @@ class SensorsScreenView(
                 )
             }
         }
-
-        card.addView(hairline())
-
-        // 4-option segmented Tail Light mode selector (DAY / PELOTON / SOLID / OFF)
-        val lightSection = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(12), 0, dp(10))
-        }
-        val labelRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(8))
-        }
-        labelRow.addView(
-            TextView(context).apply {
-                text = "TAIL LIGHT MODE"
-                setTextColor(FormTheme.MUTED)
-                textSize = 9.5f
-                letterSpacing = 0.11f
-                typeface = FormTheme.fontBold
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-        )
-        labelRow.addView(
-            TextView(context).apply {
-                text = displayLightLabel(state.radarLightMode)
-                setTextColor(if (state.radarLightMode != RadarLightMode.OFF) FormTheme.SUCCESS_TEXT else FormTheme.MUTED)
-                textSize = 11f
-                typeface = FormTheme.fontSemiBold
-            }
-        )
-        lightSection.addView(labelRow)
-
-        val segBar = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            background = FormTheme.surfaceDrawable(context, FormTheme.GROUND, FormTheme.LINE, 12f, 1f)
-            setPadding(dp(3), dp(3), dp(3), dp(3))
-        }
-        RadarLightMode.values().forEachIndexed { idx, mode ->
-            val selected = state.radarLightMode == mode
-            val btn = Button(context).apply {
-                text = shortLightLabel(mode)
-                isAllCaps = false
-                stateListAnimator = null
-                textSize = 11f
-                letterSpacing = 0.05f
-                typeface = if (selected) FormTheme.fontBold else FormTheme.fontMedium
-                setTextColor(if (selected) FormTheme.BLACK else FormTheme.MUTED)
-                background = if (selected) {
-                    FormTheme.surfaceDrawable(context, FormTheme.CTA_BG, null, 9f, 0f)
-                } else {
-                    null
-                }
-                minHeight = dp(34)
-                minimumHeight = dp(34)
-                minWidth = 0
-                minimumWidth = 0
-                setPadding(dp(2), 0, dp(2), 0)
-                maxLines = 1
-                setOnClickListener { onSelectRadarLightMode(mode) }
-            }
-            val lp = LinearLayout.LayoutParams(0, dp(34), 1f).apply {
-                if (idx > 0) marginStart = dp(3)
-            }
-            segBar.addView(btn, lp)
-        }
-        lightSection.addView(segBar)
-        card.addView(lightSection)
 
         groupsHost.addView(card)
         groupsHost.addView(spacer(dp(16)))
@@ -780,20 +709,6 @@ class SensorsScreenView(
         orientation = LinearLayout.VERTICAL
         background = FormTheme.surfaceDrawable(context, FormTheme.PANEL, FormTheme.LINE, 20f, 1f)
         setPadding(dp(14), dp(4), dp(14), dp(4))
-    }
-
-    private fun shortLightLabel(mode: RadarLightMode): String = when (mode) {
-        RadarLightMode.DAY_FLASH -> "DAY"
-        RadarLightMode.PELOTON -> "PELOTON"
-        RadarLightMode.SOLID -> "SOLID"
-        RadarLightMode.OFF -> "OFF"
-    }
-
-    private fun displayLightLabel(mode: RadarLightMode): String = when (mode) {
-        RadarLightMode.DAY_FLASH -> "Day Flash"
-        RadarLightMode.PELOTON -> "Peloton"
-        RadarLightMode.SOLID -> "Solid"
-        RadarLightMode.OFF -> "Off"
     }
 
     private fun hairline(): View = View(context).apply {
