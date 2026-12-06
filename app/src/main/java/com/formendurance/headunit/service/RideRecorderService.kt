@@ -19,6 +19,7 @@ import com.formendurance.headunit.fit.FitWriter
 import com.formendurance.headunit.model.AthleteProfile
 import com.formendurance.headunit.model.FinishedRide
 import com.formendurance.headunit.model.FlatInterval
+import com.formendurance.headunit.model.LiveLapItem
 import com.formendurance.headunit.model.LiveRideSnapshot
 import com.formendurance.headunit.model.PendingRideSummary
 import com.formendurance.headunit.model.RideDebrief
@@ -890,14 +891,43 @@ class RideRecorderService : Service() {
         emitSnapshot()
     }
 
+    fun getLiveLapItems(): List<LiveLapItem> {
+        if (!isRecording) return emptyList()
+        val out = ArrayList<LiveLapItem>(laps.size + 1)
+        laps.forEachIndexed { idx, lap ->
+            out += LiveLapItem(number = idx + 1, isCurrent = false, lap = lap)
+        }
+        val currentLap = buildLapFromSlice(System.currentTimeMillis(), trigger = 0)
+        out += LiveLapItem(number = laps.size + 1, isCurrent = true, lap = currentLap)
+        return out
+    }
+
+    private fun computeLapNormalizedPower(pwrs: List<Int>): Int? {
+        if (pwrs.isEmpty()) return null
+        if (pwrs.size < 30) return pwrs.average().roundToInt()
+        var windowSum = 0.0
+        for (i in 0 until 30) windowSum += pwrs[i]
+        var fourthSum = (windowSum / 30.0).pow(4.0)
+        var count = 1
+        for (i in 30 until pwrs.size) {
+            windowSum += pwrs[i] - pwrs[i - 30]
+            fourthSum += (windowSum / 30.0).pow(4.0)
+            count++
+        }
+        return (fourthSum / count).pow(0.25).roundToInt()
+    }
+
     private fun buildLapFromSlice(endMs: Long, trigger: Int): RideLap {
-        val slice = if (lapStartRecordIdx < records.size) records.subList(lapStartRecordIdx, records.size) else emptyList()
+        val slice = if (lapStartRecordIdx < records.size) {
+            records.subList(lapStartRecordIdx, records.size).toList()
+        } else emptyList()
         val pwrs = slice.mapNotNull { it.powerWatts }
         val hrs = slice.mapNotNull { it.heartRateBpm }
         val cads = slice.mapNotNull { it.cadenceRpm }
         val spds = slice.mapNotNull { it.speedMps }
         val lapDist = (distanceM - lapStartDistM).coerceAtLeast(0.0)
-        val lapMov = slice.size.toDouble().coerceAtLeast(1.0)
+        val lapMov = slice.size.toDouble()
+        val avgPwr = if (pwrs.isNotEmpty()) pwrs.average().roundToInt() else null
 
         return RideLap(
             startMs = lapStartMs, endMs = endMs,
@@ -905,16 +935,19 @@ class RideRecorderService : Service() {
             startLon = slice.firstOrNull { it.lon != null }?.lon,
             endLat = slice.lastOrNull { it.lat != null }?.lat,
             endLon = slice.lastOrNull { it.lon != null }?.lon,
-            elapsedSec = ((endMs - lapStartMs) / 1000.0).coerceAtLeast(1.0),
+            elapsedSec = ((endMs - lapStartMs) / 1000.0).coerceAtLeast(0.0),
             movingSec = lapMov, distanceM = lapDist,
-            avgSpeedMps = lapDist / lapMov, maxSpeedMps = spds.maxOrNull(),
-            avgHr = if (hrs.isNotEmpty()) hrs.average().toInt() else null, maxHr = hrs.maxOrNull(),
-            avgCadence = if (cads.isNotEmpty()) cads.average().toInt() else null, maxCadence = cads.maxOrNull(),
+            avgSpeedMps = if (lapMov > 0.0) lapDist / lapMov else 0.0,
+            maxSpeedMps = spds.maxOrNull(),
+            avgHr = if (hrs.isNotEmpty()) hrs.average().roundToInt() else null,
+            maxHr = hrs.maxOrNull(),
+            avgCadence = if (cads.isNotEmpty()) cads.average().roundToInt() else null,
+            maxCadence = cads.maxOrNull(),
             ascentM = (barometer.totalAscentM - lapStartAscentM).coerceAtLeast(0.0),
             descentM = (barometer.totalDescentM - lapStartDescentM).coerceAtLeast(0.0),
-            avgPower = if (pwrs.isNotEmpty()) pwrs.average().toInt() else null,
+            avgPower = avgPwr,
             maxPower = pwrs.maxOrNull(),
-            normalizedPower = if (pwrs.isNotEmpty()) pwrs.average().toInt() else null,
+            normalizedPower = computeLapNormalizedPower(pwrs),
             workJoules = if (pwrs.isNotEmpty()) pwrs.sum().toLong() else null,
             trigger = trigger
         )

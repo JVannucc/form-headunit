@@ -166,6 +166,7 @@ class HeadUnitActivity : AppCompatActivity() {
     private lateinit var pageHost: SwipeFrameLayout
     private lateinit var page0Workout: LinearLayout
     private lateinit var page3Track: TrackMapView
+    private lateinit var page4Laps: LiveLapsPageView
     private lateinit var pageIndicatorRow: LinearLayout
 
     private sealed class DynamicCellBinding(val fieldId: String) {
@@ -346,6 +347,7 @@ class HeadUnitActivity : AppCompatActivity() {
             quickDrawerOpen -> setQuickDrawerOpen(false)
             showingDjiSheet -> toggleDjiSheet(false)
             showingPostRideSummary -> showRideScreen()
+            rideView.visibility == View.VISIBLE && ridePage == totalRidePages() - 1 && page4Laps.backToList() -> Unit
             screensView.visibility == View.VISIBLE && screensView.dismissSheets() -> Unit
             screensView.visibility == View.VISIBLE && returnToRideAfterEdit -> {
                 returnToRideAfterEdit = false
@@ -497,13 +499,13 @@ class HeadUnitActivity : AppCompatActivity() {
 
     // ── Computer Profiles State ───────────────────────────────────────────────
 
-    private fun totalRidePages(): Int = 2 + activeComputerProfile().pages.size
+    private fun totalRidePages(): Int = 3 + activeComputerProfile().pages.size
 
     private fun cycleRidePage(delta: Int) {
         val total = totalRidePages().coerceAtLeast(1)
         ridePage = ((ridePage + delta) % total + total) % total
         updateRidePageVisibility()
-        if (ridePage == total - 1 && currentSnap.isRecording) {
+        if (ridePage == total - 2 && currentSnap.isRecording) {
             page3Track.update(
                 currentSnap.trackPreview,
                 currentSnap.powerSparkline,
@@ -511,6 +513,8 @@ class HeadUnitActivity : AppCompatActivity() {
                 currentSnap.courseTrack,
                 currentSnap.climbPro?.offCourseMeters ?: 0.0
             )
+        } else if (ridePage == total - 1 && currentSnap.isRecording) {
+            page4Laps.update(recorder?.getLiveLapItems().orEmpty(), cachedProfile.ftpWatts)
         }
     }
 
@@ -698,6 +702,7 @@ class HeadUnitActivity : AppCompatActivity() {
             onKeepRiding = { showRideScreen() },
             onSaveRide = { name, debrief ->
                 showingPostRideSummary = false
+                if (::page4Laps.isInitialized) page4Laps.resetSelection()
                 if (liveTrackEnabled) companionServer.sendLiveTrackEvent(JSONObject().put("type", "LIVE_END"))
                 recorder?.finishAndSaveRide(name, debrief)
                 refreshHomeWorkout()
@@ -706,6 +711,7 @@ class HeadUnitActivity : AppCompatActivity() {
             },
             onDiscardRide = {
                 showingPostRideSummary = false
+                if (::page4Laps.isInitialized) page4Laps.resetSelection()
                 if (liveTrackEnabled) companionServer.sendLiveTrackEvent(JSONObject().put("type", "LIVE_END"))
                 recorder?.discardRide()
                 showHomeScreen()
@@ -1378,8 +1384,9 @@ class HeadUnitActivity : AppCompatActivity() {
         page0Workout.addView(rideGraphView)
         page0Workout.addView(miniFooterText)
 
-        // ── Last Page: GPS Track & 60s Power Sparkline ───────────────────────
+        // ── Map Page & Last Page (Laps) ──────────────────────────────────────
         page3Track = TrackMapView(this)
+        page4Laps = LiveLapsPageView(this)
 
         rideView.addView(pageHost)
         rebuildDynamicRidePages()
@@ -1478,6 +1485,10 @@ class HeadUnitActivity : AppCompatActivity() {
 
         pageHost.addView(
             page3Track,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
+        pageHost.addView(
+            page4Laps,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
         )
 
@@ -2384,7 +2395,8 @@ class HeadUnitActivity : AppCompatActivity() {
         for (i in dynamicPageViews.indices) {
             dynamicPageViews[i].visibility = if (ridePage == i + 1) View.VISIBLE else View.GONE
         }
-        page3Track.visibility = if (ridePage == total - 1) View.VISIBLE else View.GONE
+        page3Track.visibility = if (ridePage == total - 2) View.VISIBLE else View.GONE
+        page4Laps.visibility = if (ridePage == total - 1) View.VISIBLE else View.GONE
         rebuildPageIndicatorPills()
     }
 
@@ -2535,8 +2547,9 @@ class HeadUnitActivity : AppCompatActivity() {
         // Pages 1..N: Dynamic Custom Pages (Numeric + Live Graphs)
         bindDynamicCells(s)
 
-        // Last Page: GPS Track, Loaded GPX Course & Sparkline
-        if (ridePage == totalRidePages() - 1) {
+        // Map Page & Last Page (Laps)
+        val totalPages = totalRidePages()
+        if (ridePage == totalPages - 2) {
             page3Track.update(
                 s.trackPreview,
                 s.powerSparkline,
@@ -2544,6 +2557,8 @@ class HeadUnitActivity : AppCompatActivity() {
                 s.courseTrack,
                 s.climbPro?.offCourseMeters ?: 0.0
             )
+        } else if (ridePage == totalPages - 1) {
+            page4Laps.update(recorder?.getLiveLapItems().orEmpty(), profile.ftpWatts)
         }
 
         // Relay Form Live Track telemetry over BLE every 5s when phone is connected

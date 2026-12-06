@@ -41,6 +41,12 @@ data class RideLap(
     val trigger: Int // 0 = manual, 7 = sessionEnd
 )
 
+data class LiveLapItem(
+    val number: Int,
+    val isCurrent: Boolean,
+    val lap: RideLap
+)
+
 data class RideTotals(
     val elapsedSec: Double,
     val movingSec: Double,
