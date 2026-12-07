@@ -15,6 +15,7 @@ class EditorialHeroCardView(context: Context) : View(context) {
     private var sportText = "Ride"
     private var titleText = "Ready to ride"
     private var durationText = "Free ride"
+    private var artAsset = "art/cycling.jpg"
 
     private var photoBitmap: Bitmap? = null
     private val photoRect = RectF()
@@ -57,7 +58,13 @@ class EditorialHeroCardView(context: Context) : View(context) {
         foreground = FormTheme.pressable(context, null, 24f)
     }
 
-    fun update(eyebrow: String, sport: String, title: String, duration: String) {
+    fun update(
+        eyebrow: String,
+        sport: String,
+        title: String,
+        duration: String,
+        artAsset: String = "art/cycling.jpg"
+    ) {
         eyebrowText = eyebrow
         sportText = sport
         titleText = title
@@ -67,15 +74,30 @@ class EditorialHeroCardView(context: Context) : View(context) {
         sportPaint.typeface = FormTheme.fontMedium
         titlePaint.typeface = FormTheme.fontSemiBold
         durationPaint.typeface = FormTheme.fontMedium
+        if (this.artAsset != artAsset) {
+            this.artAsset = artAsset
+            if (width > 0 && height > 0) {
+                val targetAsset = artAsset
+                FormArtwork.request(context, targetAsset, width, height) { art ->
+                    if (this.artAsset == targetAsset) {
+                        photoBitmap = art
+                        invalidate()
+                    }
+                }
+            }
+        }
         invalidate()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0 || h <= 0) return
-        FormArtwork.request(context, "art/cycling.jpg", w, h) { art ->
-            photoBitmap = art
-            invalidate()
+        val targetAsset = artAsset
+        FormArtwork.request(context, targetAsset, w, h) { art ->
+            if (this.artAsset == targetAsset) {
+                photoBitmap = art
+                invalidate()
+            }
         }
         val wf = w.toFloat()
         val hf = h.toFloat()

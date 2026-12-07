@@ -163,6 +163,38 @@ class PostRideSummaryView(
 
         body.addView(spacer(dp(12)))
 
+        if (summary.brickRunMinutes != null || summary.brickRunName != null) {
+            val nextRun = when {
+                summary.brickRunMinutes != null && !summary.brickRunName.isNullOrBlank() ->
+                    "Next: ${summary.brickRunMinutes}m run · ${summary.brickRunName} on Form Mobile"
+                summary.brickRunMinutes != null ->
+                    "Next: ${summary.brickRunMinutes}m off-the-bike run on Form Mobile"
+                else ->
+                    "Next: ${summary.brickRunName} on Form Mobile"
+            }
+            val brickBox = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                background = FormTheme.surfaceDrawable(context, FormTheme.ELEVATED, FormTheme.LINE, 12f)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                addView(TextView(context).apply {
+                    text = "BRICK · BIKE LEG COMPLETE"
+                    setTextColor(FormTheme.ACCENT)
+                    textSize = 10f
+                    letterSpacing = 0.14f
+                    typeface = FormTheme.fontBold
+                })
+                addView(TextView(context).apply {
+                    text = nextRun
+                    setTextColor(FormTheme.INK_SOFT)
+                    textSize = 12.5f
+                    typeface = FormTheme.fontMedium
+                    setPadding(0, dp(3), 0, 0)
+                })
+            }
+            body.addView(brickBox)
+            body.addView(spacer(dp(12)))
+        }
+
         // 3. 2-column summary stat grid (exact mirror of RideScreen.tsx Summary)
         val stats = listOf(
             "AVG SPEED" to formatSpeed(totals.avgSpeedMps),

@@ -142,7 +142,9 @@ data class PendingRideSummary(
     val defaultName: String,
     val subtype: String = "road",
     val totals: RideTotals,
-    val laps: List<RideLap>
+    val laps: List<RideLap>,
+    val brickRunMinutes: Int? = null,
+    val brickRunName: String? = null
 )
 
 data class RadarTarget(

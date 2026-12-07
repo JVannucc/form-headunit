@@ -44,6 +44,7 @@ import com.formendurance.headunit.model.FieldFormatter
 import com.formendurance.headunit.model.LiveRideSnapshot
 import com.formendurance.headunit.model.StartPrompt
 import com.formendurance.headunit.model.RideDebrief
+import com.formendurance.headunit.model.RideSubtype
 import com.formendurance.headunit.model.SyncedComputerProfile
 import com.formendurance.headunit.model.SyncedWorkout
 import com.formendurance.headunit.sensors.ScannedBleDevice
@@ -57,6 +58,7 @@ import com.formendurance.headunit.trainer.TrainerRemoteClient
 import com.formendurance.headunit.trainer.TrainerRemoteSnapshot
 import org.json.JSONObject
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
@@ -238,6 +240,8 @@ class HeadUnitActivity : AppCompatActivity() {
     // Home widgets (Editorial Form Overview 1:1)
     private lateinit var homeDateText: TextView
     private lateinit var heroSessionCard: EditorialHeroCardView
+    private lateinit var freeRideCardView: View
+    private lateinit var freeRideSpacer: View
     private lateinit var freeRideSubtitleText: TextView
     private lateinit var homeRideTypeCards: RideTypeCardsView
     private lateinit var routesChipText: TextView
@@ -433,6 +437,7 @@ class HeadUnitActivity : AppCompatActivity() {
             splashOverlay.playWake(currentSnap.batteryPercent)
         }
         if (isOnTab(MainTab.SENSORS)) renderSensorsView(force = true)
+        if (isOnTab(MainTab.OVERVIEW)) refreshHomeWorkout()
         // Snapshots were not drawn while hidden: draw the latest one now.
         renderSnapshot(currentSnap)
     }
@@ -1420,7 +1425,7 @@ class HeadUnitActivity : AppCompatActivity() {
         }
 
         // 3. Horizontal action banner card ("Free ride" + crisp white [ Start ] pill)
-        val freeRideCard = LinearLayout(this).apply {
+        freeRideCardView = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = keyBg(FormTheme.PANEL, FormTheme.LINE, radiusDp = 20)
@@ -1428,6 +1433,7 @@ class HeadUnitActivity : AppCompatActivity() {
             // Lands directly on the rider's primary custom data screen.
             setOnClickListener { startRideAndShow(workout = null, landingPage = 1) }
         }
+        val freeRideCard = freeRideCardView as LinearLayout
         val freeIcon = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
             background = keyBg(Color.parseColor("#182028"), FormTheme.LINE, radiusDp = 20)
@@ -1615,14 +1621,16 @@ class HeadUnitActivity : AppCompatActivity() {
             setSelected(store.selectedRideType)
             onSelect = { sub ->
                 store.selectedRideType = sub.key
+                refreshHomeWorkout()
             }
         }
 
         scrollContent.addView(headerRow)
         scrollContent.addView(heroSessionCard)
         scrollContent.addView(spacer(dp(12)))
+        freeRideSpacer = spacer(dp(12))
         scrollContent.addView(freeRideCard)
-        scrollContent.addView(spacer(dp(12)))
+        scrollContent.addView(freeRideSpacer)
         scrollContent.addView(homeRideTypeCards)
         scrollContent.addView(spacer(dp(12)))
         scrollContent.addView(quickChipRow)
@@ -2607,7 +2615,39 @@ class HeadUnitActivity : AppCompatActivity() {
         val list = store.loadWorkouts()
         if (list.isEmpty()) return null
         val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-        return list.firstOrNull { it.date == todayStr } ?: list.first()
+        return list.firstOrNull { w ->
+            w.source != "library" &&
+                w.date.length >= 10 &&
+                w.date.substring(0, 10) == todayStr
+        }
+    }
+
+    private fun pickNextUpcomingWorkout(): SyncedWorkout? {
+        val list = store.loadWorkouts()
+        if (list.isEmpty()) return null
+        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        return list
+            .filter { w ->
+                w.source != "library" &&
+                    w.date.length >= 10 &&
+                    w.date.substring(0, 10) > todayStr
+            }
+            .minByOrNull { it.date.substring(0, 10) }
+    }
+
+    private fun workoutDayLabel(dateIso: String): String {
+        val key = dateIso.take(10)
+        val isoFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val today = Date()
+        val todayStr = isoFmt.format(today)
+        if (key == todayStr) return "Today"
+        val tomorrowStr = isoFmt.format(Calendar.getInstance().apply {
+            time = today
+            add(Calendar.DAY_OF_YEAR, 1)
+        }.time)
+        if (key == tomorrowStr) return "Tomorrow"
+        val parsed = runCatching { isoFmt.parse(key) }.getOrNull() ?: return key
+        return SimpleDateFormat("EEE, d MMM", Locale.US).format(parsed)
     }
 
     /** The route chosen for the next ride. Null when none is, or when a sync has removed it. */
@@ -2648,19 +2688,47 @@ class HeadUnitActivity : AppCompatActivity() {
             val h = w.durationMinutes / 60
             val m = w.durationMinutes % 60
             val durStr = if (h > 0) "${h}h ${String.format(Locale.US, "%02d", m)}m" else "${m}m"
+            val sportLabel = if (w.isBrick) "Brick · Bike leg" else "Ride"
+            val subText = when {
+                w.isBrick && (w.brickRunMinutes ?: 0) > 0 ->
+                    "$durStr bike · then ${w.brickRunMinutes}m run · FTP ${profile.ftpWatts} W"
+                w.isBrick ->
+                    "$durStr bike leg · FTP ${profile.ftpWatts} W"
+                else ->
+                    "$durStr · FTP ${profile.ftpWatts} W"
+            }
             heroSessionCard.update(
                 eyebrow = "Your next session · Today",
-                sport = "Ride",
+                sport = sportLabel,
                 title = w.name,
-                duration = "$durStr · FTP ${profile.ftpWatts} W"
+                duration = subText,
+                artAsset = if (w.isBrick) "art/brick.jpg" else "art/cycling.jpg"
             )
+            freeRideCardView.visibility = View.VISIBLE
+            freeRideSpacer.visibility = View.VISIBLE
         } else {
+            val sub = RideSubtype.fromKey(store.selectedRideType)
+            val next = pickNextUpcomingWorkout()
+            val course = selectedCourse()
+            val eyebrow = if (next != null) {
+                "No workout today · Next ${workoutDayLabel(next.date)}"
+            } else {
+                "No workout planned"
+            }
+            val subText = if (course != null) {
+                String.format(Locale.US, "Route · %s · %.1f km", course.name, course.distanceKm)
+            } else {
+                "Tap to start · FTP ${profile.ftpWatts} W"
+            }
             heroSessionCard.update(
-                eyebrow = "Form Bike Computer",
-                sport = "Ride",
-                title = "Ready to ride",
-                duration = "FTP ${profile.ftpWatts} W · Start"
+                eyebrow = eyebrow,
+                sport = "${sub.label} ride",
+                title = "Start a ride",
+                duration = subText,
+                artAsset = sub.assetPath
             )
+            freeRideCardView.visibility = View.GONE
+            freeRideSpacer.visibility = View.GONE
         }
 
         val weekAgoMs = System.currentTimeMillis() - 7L * 24L * 3600L * 1000L

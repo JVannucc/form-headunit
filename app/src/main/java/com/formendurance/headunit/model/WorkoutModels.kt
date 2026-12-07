@@ -108,8 +108,13 @@ data class SyncedWorkout(
     val durationMinutes: Int,
     val description: String? = null,
     val planName: String? = null,
-    val steps: List<WorkoutStep> = emptyList()
+    val steps: List<WorkoutStep> = emptyList(),
+    val source: String = "plan",
+    val brickGroup: String? = null,
+    val brickRunMinutes: Int? = null,
+    val brickRunName: String? = null
 ) {
+    val isBrick: Boolean get() = !brickGroup.isNullOrBlank()
     fun flatten(ftpWatts: Int): List<FlatInterval> {
         val out = mutableListOf<FlatInterval>()
         for (step in steps) {
@@ -186,8 +191,12 @@ data class SyncedWorkout(
         put("name", name)
         put("date", date)
         put("durationMinutes", durationMinutes)
+        put("source", source)
         if (description != null) put("description", description)
         if (planName != null) put("planName", planName)
+        if (brickGroup != null) put("brickGroup", brickGroup)
+        if (brickRunMinutes != null) put("brickRunMinutes", brickRunMinutes)
+        if (brickRunName != null) put("brickRunName", brickRunName)
         put("steps", JSONArray().apply { steps.forEach { put(it.toJson()) } })
     }
 
@@ -198,6 +207,9 @@ data class SyncedWorkout(
             for (i in 0 until stepsArr.length()) {
                 stepsArr.optJSONObject(i)?.let { list += WorkoutStep.fromJson(it) }
             }
+            val rawBrickMins = if (obj.has("brickRunMinutes") && !obj.isNull("brickRunMinutes")) {
+                obj.optInt("brickRunMinutes", 0).takeIf { it > 0 }
+            } else null
             return SyncedWorkout(
                 id = obj.optText("id", "workout"),
                 name = obj.optText("name", "Ride Workout"),
@@ -205,7 +217,11 @@ data class SyncedWorkout(
                 durationMinutes = obj.optInt("durationMinutes", 60),
                 description = obj.optTextOrNull("description"),
                 planName = obj.optTextOrNull("planName"),
-                steps = list
+                steps = list,
+                source = obj.optText("source", "plan"),
+                brickGroup = obj.optTextOrNull("brickGroup"),
+                brickRunMinutes = rawBrickMins,
+                brickRunName = obj.optTextOrNull("brickRunName")
             )
         }
     }

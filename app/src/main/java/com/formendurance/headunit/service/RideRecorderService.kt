@@ -223,6 +223,8 @@ class RideRecorderService : Service() {
 
     // Structured workout + cue state
     private var activeWorkoutName: String? = null
+    private var activeBrickRunMinutes: Int? = null
+    private var activeBrickRunName: String? = null
     private var activeIntervals: List<FlatInterval> = emptyList()
     private var workoutElapsedSec = 0
     private var workoutLaps: WorkoutLaps = WorkoutLaps.None
@@ -676,6 +678,8 @@ class RideRecorderService : Service() {
         lapStartDescentM = 0.0
 
         activeWorkoutName = workout?.name
+        activeBrickRunMinutes = if (workout?.isBrick == true) workout.brickRunMinutes else null
+        activeBrickRunName = if (workout?.isBrick == true) workout.brickRunName else null
         activeIntervals = workout?.flatten(profile.ftpWatts) ?: emptyList()
         workoutElapsedSec = 0
         // A1: the first step is already running; its lap is the one opened at the start.
@@ -781,7 +785,9 @@ class RideRecorderService : Service() {
             defaultName = defaultName,
             subtype = activeRideSubtype,
             totals = totals,
-            laps = previewLaps
+            laps = previewLaps,
+            brickRunMinutes = activeBrickRunMinutes,
+            brickRunName = activeBrickRunName
         )
     }
 
@@ -862,6 +868,8 @@ class RideRecorderService : Service() {
         activeFuelMsg = null
         activeTurnText = null
         activeWorkoutName = null
+        activeBrickRunMinutes = null
+        activeBrickRunName = null
         activeIntervals = emptyList()
         workoutLaps = WorkoutLaps.None
         autoLap = AutoLap.Off
@@ -1064,6 +1072,8 @@ class RideRecorderService : Service() {
         lastGpsLoc = null
         lastGpsFixMs = 0L
         activeWorkoutName = null
+        activeBrickRunMinutes = null
+        activeBrickRunName = null
         activeIntervals = emptyList()
         workoutLaps = WorkoutLaps.None
         autoLap = AutoLap.Off
